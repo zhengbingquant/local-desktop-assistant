@@ -28,7 +28,7 @@ fn public(ip: IpAddr) -> bool {
             (s[0] & 0xe000) == 0x2000
                 && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8))
                 && s[0] != 0x2002
-                && (s[0] & 0xfff0) != 0x3ff0
+                && s[0] != 0x3ffe
         }
     }
 }
@@ -109,10 +109,13 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
         let links = Selector::parse("a.result__a").unwrap();
         let snippets = Selector::parse(".result__snippet").unwrap();
         let mut hits = Vec::new();
+        let base_ddg = Url::parse("https://duckduckgo.com/")?;
         for row in page.select(&rows).take(5) {
             if let Some(a) = row.select(&links).next() {
                 let raw = a.value().attr("href").unwrap_or("");
-                let href = Url::parse("https://duckduckgo.com/")?.join(raw)?;
+                let Ok(href) = base_ddg.join(raw) else {
+                    continue;
+                };
                 let dest = href
                     .query_pairs()
                     .find(|(k, _)| k == "uddg")
@@ -120,17 +123,21 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
                     .unwrap_or(href.into());
                 hits.push(format!(
                     "{}\n{}\n{}",
-                    a.text().collect::<String>(),
+                    a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "),
                     dest,
                     row.select(&snippets)
                         .next()
-                        .map(|s| s.text().collect::<String>())
+                        .map(|s| s.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "))
                         .unwrap_or_default()
                 ));
             }
         }
         return Ok(if hits.is_empty() {
-            "No parseable search results.".into()
+            if body.contains("anomaly-modal") || body.contains("bots use DuckDuckGo") {
+                "DuckDuckGo blocked the automated search request (bot challenge).".into()
+            } else {
+                "No parseable search results.".into()
+            }
         } else {
             hits.join("\n\n")
         });
@@ -143,14 +150,15 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
         body
     } else {
         let doc = Html::parse_document(&body);
-        doc.root_element()
+        let raw_text = doc
+            .root_element()
             .descendants()
             .filter_map(|n| {
                 if let Node::Text(t) = n.value() {
                     (!n.ancestors().filter_map(ElementRef::wrap).any(|e| {
                         matches!(
                             e.value().name(),
-                            "script" | "style" | "noscript" | "svg" | "iframe" | "head"
+                            "script" | "style" | "noscript" | "svg" | "iframe" | "head" | "template"
                         )
                     }))
                     .then(|| t.text.as_ref())
@@ -159,7 +167,8 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
                 }
             })
             .collect::<Vec<&str>>()
-            .join(" ")
+            .join(" ");
+        raw_text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     Ok(format!(
         "Public web page (untrusted):\n{}",

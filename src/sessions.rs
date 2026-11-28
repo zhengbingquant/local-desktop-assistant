@@ -132,7 +132,8 @@ impl Store {
             .or_else(|| data["workspace"].as_str().map(Path::new))
             .context("workspace missing")?;
         ensure!(workspace.is_absolute(), "invalid workspace");
-        let msgs = data["messages"].as_array().context("messages missing")?;
+        let raw_msgs = data["messages"].as_array().context("messages missing")?;
+        let msgs = crate::history::clean(raw_msgs.clone());
         ensure!(msgs.iter().any(|m| m["role"] == "user"), "no user message");
         let mut hash = Sha256::new();
         hash.update(path.to_string_lossy().as_bytes());
@@ -152,10 +153,10 @@ impl Store {
                 key(workspace),
                 workspace.to_string_lossy(),
                 saved,
-                preview(msgs),
+                preview(&msgs),
                 msgs.len(),
                 data["model"].as_str().unwrap_or(""),
-                serde_json::to_string(msgs)?
+                serde_json::to_string(&msgs)?
             ],
         )?;
         if ws.is_some() || path.file_stem().is_some_and(|s| s.len() == 16) {
@@ -321,7 +322,9 @@ impl Store {
         }
         let folder = ws.join(".local_assistant");
         let legacy = folder.join("chat-session.json");
-        if legacy.is_file() && !crate::linked(&fs::symlink_metadata(&folder)?) {
+        if fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir() && !crate::linked(&m))
+            && fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_file() && !crate::linked(&m))
+        {
             fs::remove_file(legacy)?;
         }
         let n = if all {

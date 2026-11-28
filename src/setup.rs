@@ -68,6 +68,7 @@ fn client() -> Result<Client> {
         .https_only(true)
         .user_agent("luma-local-assistant-installer")
         .connect_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(30))
         .timeout(Duration::from_secs(24 * 3600))
         .build()?)
 }
@@ -84,7 +85,16 @@ fn lock(dir: &Path) -> Result<File> {
 }
 fn checksum(path: &Path) -> Result<String> {
     let mut sha = Sha256::new();
-    io::copy(&mut BufReader::new(File::open(path)?), &mut sha)?;
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        ensure!(!crate::interrupted(), "Verification interrupted");
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+    }
     Ok(format!("{:x}", sha.finalize()))
 }
 fn patterns(backend: &str) -> Vec<String> {
@@ -108,6 +118,13 @@ fn runtime(home: &Path, tag: &str, backend: &str, force: bool, dry: bool) -> Res
             dir.display()
         );
         return Ok(());
+    }
+    if !dry {
+        ensure!(
+            force || !dir.exists(),
+            "Existing runtime directory at {}. Use --force to replace it.",
+            dir.display()
+        );
     }
     ensure!(
         tag.bytes()
@@ -148,7 +165,7 @@ fn runtime(home: &Path, tag: &str, backend: &str, force: bool, dry: bool) -> Res
     for a in &assets {
         println!(
             "  {} · {} MiB",
-            a["name"],
+            safe(a["name"].as_str().unwrap_or("asset")),
             a["size"].as_u64().unwrap_or(0) >> 20
         );
     }
@@ -333,14 +350,21 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
             offset >> 20
         );
         if offset < asset.bytes {
-            let mut req = client.get(format!(
+            let url = format!(
                 "https://huggingface.co/{repo}/resolve/main/{}?download=true",
                 asset.file
-            ));
+            );
+            let mut req = client.get(&url);
             if offset > 0 {
                 req = req.header("Range", format!("bytes={offset}-"));
             }
-            let mut resp = req.send()?.error_for_status()?;
+            let mut resp = req.send()?;
+            if offset > 0 && resp.status().as_u16() == 416 {
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                resp = client.get(&url).send()?;
+            }
+            resp = resp.error_for_status()?;
             if resp.status().as_u16() == 206 {
                 ensure!(
                     resp.headers()
@@ -401,12 +425,23 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
     let model = Model::inspect(model::resolve(home, &opt.model)?, opt)?;
     let exe = home.join("runtime/llama.cpp/llama-completion.exe");
     ensure!(exe.is_file(), "Install llama.cpp with luma install-runtime");
+    let reasoning_on = model.reasoning && opt.reasoning_effort != "none";
     let mut cmd = Command::new(exe);
     cmd.arg("--model").arg(&model.path).args([
         "--conversation",
         "--interactive-first",
         "--simple-io",
         "--offline",
+        "--jinja",
+        "--system-prompt",
+        "You are a helpful local assistant. Be clear, practical, and concise by default. Be honest when uncertain.",
+        "--verbosity",
+        "1",
+        "--no-log-prefix",
+        "--no-log-timestamps",
+        "--log-colors",
+        "off",
+        "--no-display-prompt",
         "--ctx-size",
         &model.ctx.to_string(),
         "--fit",
@@ -424,7 +459,7 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
         "--ubatch-size",
         if model.resident { "128" } else { "512" },
         "--reasoning",
-        if model.reasoning { "on" } else { "off" },
+        if reasoning_on { "on" } else { "off" },
         "--temp",
         &model.temp.to_string(),
         "--top-p",
@@ -432,8 +467,29 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
         "--top-k",
         &model.top_k.to_string(),
     ]);
+    if reasoning_on {
+        cmd.args(["--reasoning-effort", &opt.reasoning_effort]);
+        if opt.thinking_budget > 0 {
+            cmd.args(["--reasoning-budget", &opt.thinking_budget.to_string()]);
+        }
+    }
     if let Some(n) = model.threads {
         cmd.args(["--threads", &n.to_string()]);
+    }
+    if let Some(n) = opt.batch_threads {
+        cmd.args(["--threads-batch", &n.to_string()]);
+    }
+    if model.spec != "none" {
+        cmd.args(["--spec-type", &model.spec]);
+    }
+    if model.spec == "draft-mtp" {
+        cmd.args([
+            "--spec-draft-n-max",
+            if model.resident { "3" } else { "1" },
+        ]);
+        if let Some(p) = &opt.draft_model {
+            cmd.arg("--model-draft").arg(p);
+        }
     }
     println!("{} · plain local chat", safe(&model.name));
     ensure!(cmd.status()?.success(), "Plain chat process stopped");
@@ -450,20 +506,23 @@ fn install_command(home: &Path) -> Result<()> {
     };
     let bin =
         std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
-            .join("Programs/LocalAssistant/bin");
+            .join("Programs")
+            .join("LocalAssistant")
+            .join("bin");
     fs::create_dir_all(&bin)?;
-    let exe = std::env::current_exe()?;
-    let launch = format!(
-        "\u{feff}& '{}' --home '{}' @args\r\nexit $LASTEXITCODE\r\n",
-        exe.display().to_string().replace('\'', "''"),
-        home.display().to_string().replace('\'', "''")
+    let exe = dunce::canonicalize(std::env::current_exe()?)?;
+    let home = dunce::canonicalize(home)?;
+    let legacy_ps1 = bin.join("launch.ps1");
+    if legacy_ps1.is_file() {
+        let _ = fs::remove_file(legacy_ps1);
+    }
+    let shim = format!(
+        "@echo off\r\n\"{}\" --home \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
+        exe.display().to_string().replace('%', "%%"),
+        home.display().to_string().replace('%', "%%")
     );
-    fs::write(bin.join("launch.ps1"), launch)?;
     for name in ["luma.cmd", "local-assistant.cmd"] {
-        fs::write(
-            bin.join(name),
-            "@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%~dp0launch.ps1\" %*\r\nexit /b %ERRORLEVEL%\r\n",
-        )?;
+        fs::write(bin.join(name), &shim)?;
     }
     let (env, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey("Environment")?;
     // Read the unexpanded registry data so existing %VARIABLE% entries survive.
