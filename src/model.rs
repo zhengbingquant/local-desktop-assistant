@@ -10,9 +10,46 @@ use std::{
 };
 use walkdir::WalkDir;
 
+fn is_secondary_shard(name: &str) -> bool {
+    // Match Hugging Face / llama.cpp multi-part suffixes like "-00002-of-00004.gguf".
+    let Some(stem) = name.strip_suffix(".gguf") else {
+        return false;
+    };
+    let Some((prefix, total)) = stem.rsplit_once("-of-") else {
+        return false;
+    };
+    let Some((_, part)) = prefix.rsplit_once('-') else {
+        return false;
+    };
+    total.len() == 5
+        && part.len() == 5
+        && total.bytes().all(|b| b.is_ascii_digit())
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && part != "00001"
+}
+fn matches_needle(name: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let size_token = needle.ends_with('b')
+        && needle.len() > 1
+        && needle[..needle.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit());
+    if !size_token {
+        return name.contains(needle);
+    }
+    name.match_indices(needle).any(|(idx, _)| {
+        let prev_digit = idx > 0 && name.as_bytes()[idx - 1].is_ascii_digit();
+        let next = idx + needle.len();
+        let next_alnum = next < name.len() && name.as_bytes()[next].is_ascii_alphanumeric();
+        !prev_digit && !next_alnum
+    })
+}
 pub fn discover(home: &Path) -> Vec<PathBuf> {
     let mut models: Vec<_> = WalkDir::new(home.join("models"))
         .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .map(|e| e.into_path())
@@ -25,6 +62,7 @@ pub fn discover(home: &Path) -> Vec<PathBuf> {
             name.ends_with(".gguf")
                 && !name.contains("mmproj")
                 && !name.contains("mtp")
+                && !is_secondary_shard(&name)
                 && !p.with_extension("gguf.aria2").exists()
                 && p.metadata().is_ok_and(|m| m.len() >= 100 * 1024 * 1024)
         })
@@ -68,11 +106,12 @@ pub fn resolve(home: &Path, target: &str) -> Result<PathBuf> {
     models
         .into_iter()
         .find(|p| {
-            p.file_name()
+            let n = p
+                .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
-                .to_lowercase()
-                .contains(&needle)
+                .to_lowercase();
+            matches_needle(&n, &needle)
         })
         .with_context(|| {
             format!("Model '{target}' unavailable. Download a GGUF or pass --model <path>.")
@@ -99,6 +138,40 @@ fn string(r: &mut Header) -> Result<String> {
     r.read_exact(&mut b)?;
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
+fn skip_array(r: &mut Header, depth: usize) -> Result<()> {
+    ensure!(depth <= 8, "GGUF array nesting too deep");
+    let elem = word(r)?;
+    let n = length(r)?;
+    ensure!(n < 100_000_000, "GGUF array too large");
+    match elem {
+        8 => {
+            for _ in 0..n {
+                let size = length(r)?;
+                ensure!(size <= 16 << 20, "invalid GGUF string");
+                let offset = i64::try_from(size).context("GGUF string offset overflow")?;
+                r.seek_relative(offset)?;
+            }
+        }
+        9 => {
+            for _ in 0..n {
+                skip_array(r, depth + 1)?;
+            }
+        }
+        _ => {
+            let width: u64 = match elem {
+                0 | 1 | 7 => 1,
+                2 | 3 => 2,
+                4..=6 => 4,
+                10..=12 => 8,
+                _ => bail!("invalid GGUF array type"),
+            };
+            let bytes = n.checked_mul(width).context("GGUF array size overflow")?;
+            let offset = i64::try_from(bytes).context("GGUF array offset overflow")?;
+            r.seek_relative(offset)?;
+        }
+    }
+    Ok(())
+}
 fn value(r: &mut Header, kind: u32) -> Result<Value> {
     Ok(match kind {
         0 => json!(u8::from_le_bytes(bytes(r)?)),
@@ -114,25 +187,7 @@ fn value(r: &mut Header, kind: u32) -> Result<Value> {
         11 => json!(i64::from_le_bytes(bytes(r)?)),
         12 => json!(f64::from_le_bytes(bytes(r)?)),
         9 => {
-            let elem = word(r)?;
-            let n = length(r)?;
-            ensure!(n < 100_000_000, "GGUF array too large");
-            if elem == 8 {
-                for _ in 0..n {
-                    let size = length(r)?;
-                    ensure!(size <= 16 << 20, "invalid GGUF string");
-                    r.seek_relative(size as i64)?;
-                }
-            } else {
-                let width = match elem {
-                    0 | 1 | 7 => 1,
-                    2 | 3 => 2,
-                    4..=6 => 4,
-                    10..=12 => 8,
-                    _ => bail!("invalid GGUF array type"),
-                };
-                r.seek_relative((n * width) as i64)?;
-            }
+            skip_array(r, 0)?;
             Value::Null
         }
         _ => bail!("invalid GGUF metadata type"),
@@ -198,10 +253,14 @@ impl Model {
             });
         let vram = smi
             .and_then(|exe| {
-                Command::new(exe)
-                    .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-                    .output()
-                    .ok()
+                let mut cmd = Command::new(exe);
+                cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.output().ok()
             })
             .and_then(|o| {
                 String::from_utf8_lossy(&o.stdout)
@@ -210,7 +269,7 @@ impl Model {
                     .max()
             })
             .unwrap_or(0);
-        let resident = size <= vram * 1024 * 1024 * 4 / 5;
+        let resident = size <= vram.saturating_mul(1024 * 1024) * 4 / 5;
         let trained = get(&format!("{arch}.context_length"))
             .as_u64()
             .filter(|n| *n > 0)
