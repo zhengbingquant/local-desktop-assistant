@@ -33,7 +33,7 @@
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read a text file inside the workspace, optionally by line range. Secret files, binary files, and files over 2 MiB are blocked.",
+      "description": "Read a text file inside the workspace, optionally by line range (up to 400 lines per call). Secret files, binary files, and files over 2 MiB are blocked.",
       "parameters": {
         "type": "object",
         "properties": {

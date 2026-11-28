@@ -25,7 +25,7 @@ fn integer(v: &Value, k: &str, default: usize, min: usize, max: usize) -> Result
 }
 fn excluded(name: &str) -> bool {
     let n = name.to_lowercase();
-    let suffix = n.rsplit('.').next().unwrap_or("");
+    let suffix = n.rsplit_once('.').map_or("", |(_, ext)| ext);
     matches!(
         n.as_str(),
         ".git"
@@ -86,20 +86,52 @@ fn excluded(name: &str) -> bool {
                 | "wav"
         )
 }
-fn read(path: &Path) -> Result<Vec<u8>> {
+fn read_into(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
+    buf.clear();
     let f = fs::File::open(path)?;
     let m = f.metadata()?;
     ensure!(
         m.is_file() && m.len() <= MAX,
         "Expected a regular file of at most 2 MiB"
     );
-    let mut b = Vec::new();
-    f.take(MAX + 1).read_to_end(&mut b)?;
+    f.take(MAX + 1).read_to_end(buf)?;
     ensure!(
-        b.len() as u64 <= MAX && !b.contains(&0),
+        buf.len() as u64 <= MAX && !buf.contains(&0),
         "File is too large or binary"
     );
+    Ok(())
+}
+fn read(path: &Path) -> Result<Vec<u8>> {
+    let mut b = Vec::new();
+    read_into(path, &mut b)?;
     Ok(b)
+}
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        !n.is_empty() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+fn strip_workspace_prefix(request: &Path, root: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let mut req = request.components();
+        for rc in root.components() {
+            let pc = req.next()?;
+            if !rc
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&pc.as_os_str().to_string_lossy())
+            {
+                return None;
+            }
+        }
+        Some(req.as_path().to_path_buf())
+    } else {
+        request.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
 }
 fn text(b: &[u8]) -> Result<&str> {
     Ok(std::str::from_utf8(
@@ -133,11 +165,9 @@ impl Workspace {
     pub fn path(&self, s: &str) -> Result<PathBuf> {
         let request = Path::new(s.trim_matches(['"', '\'']));
         let rel = if request.is_absolute() {
-            request
-                .strip_prefix(&self.root)
-                .context("Path leaves the workspace")?
+            strip_workspace_prefix(request, &self.root).context("Path leaves the workspace")?
         } else {
-            request
+            request.to_path_buf()
         };
         let mut dest = self.root.clone();
         for part in rel.components() {
@@ -212,7 +242,7 @@ impl Workspace {
         depth: usize,
     ) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
         walkdir::WalkDir::new(base)
-            .max_depth(depth + 1)
+            .max_depth(depth)
             .follow_links(false)
             .into_iter()
             .filter_entry(move |e| {
@@ -275,14 +305,30 @@ impl Workspace {
                     start,
                     start.saturating_add(399),
                 )?;
-                let lines = text(&data)?
-                    .lines()
-                    .enumerate()
-                    .skip(start - 1)
-                    .take(end - start + 1)
-                    .map(|(i, l)| format!("{}: {l}", i + 1))
-                    .collect::<Vec<_>>();
-                Ok(format!("File: {s}\n{}", lines.join("\n")))
+                let src = text(&data)?;
+                let mut total = 0usize;
+                let mut lines = Vec::new();
+                for (i, l) in src.lines().enumerate() {
+                    total = i + 1;
+                    if total >= start && total <= end {
+                        lines.push(format!("{total}: {l}"));
+                    }
+                }
+                if lines.is_empty() {
+                    return Ok(if total == 0 {
+                        format!("File: {s} (empty file)")
+                    } else {
+                        format!("File: {s} ({total} lines; start_line {start} is past end of file)")
+                    });
+                }
+                let shown_end = start + lines.len() - 1;
+                let mut out = format!("File: {s}\n{}", lines.join("\n"));
+                if shown_end < total {
+                    out.push_str(&format!(
+                        "\n[showing lines {start}-{shown_end} of {total}; pass start_line/end_line to read more]"
+                    ));
+                }
+                Ok(out)
             }
             "search_text" => {
                 let q = string(args, "query")?.to_lowercase();
@@ -297,6 +343,7 @@ impl Workspace {
                 ensure!(base.exists(), "Path does not exist");
                 let mut hits = Vec::new();
                 let mut scanned = 0;
+                let mut buf = Vec::new();
                 for e in self
                     .walk(&base, 10)
                     .filter(|e| glob.is_match(e.file_name()))
@@ -306,10 +353,12 @@ impl Workspace {
                         bail!("Interrupted")
                     }
                     scanned += 1;
-                    let Ok(b) = read(e.path()) else { continue };
-                    let Ok(src) = text(&b) else { continue };
+                    if read_into(e.path(), &mut buf).is_err() {
+                        continue;
+                    }
+                    let Ok(src) = text(&buf) else { continue };
                     for (i, l) in src.lines().enumerate() {
-                        if l.to_lowercase().contains(&q) {
+                        if contains_ci(l, &q) {
                             hits.push(format!(
                                 "{}:{}: {}",
                                 e.path().strip_prefix(&self.root)?.display(),
@@ -324,6 +373,8 @@ impl Workspace {
                 }
                 Ok(if hits.is_empty() {
                     format!("No matches in {scanned} files.")
+                } else if scanned == 4000 {
+                    format!("{}\n[file scan capped at 4000 files]", hits.join("\n"))
                 } else {
                     hits.join("\n")
                 })
