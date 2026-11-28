@@ -132,19 +132,26 @@ pub fn linked(m: &std::fs::Metadata) -> bool {
         m.file_type().is_symlink()
     }
 }
+fn normalize_windows_path(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('/', "\\").to_lowercase();
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
 fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        normalize_windows_path(a) == normalize_windows_path(b)
     } else {
         a == b
     }
 }
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 fn interrupted() -> bool {
-    INTERRUPTED.load(Ordering::Relaxed)
+    INTERRUPTED.load(Ordering::SeqCst)
 }
 fn reset_interrupt() {
-    INTERRUPTED.store(false, Ordering::Relaxed)
+    INTERRUPTED.store(false, Ordering::SeqCst)
 }
 fn run() -> Result<()> {
     let opt = Options::parse_from(std::env::args_os().map(|arg| {
@@ -162,6 +169,7 @@ fn run() -> Result<()> {
             "-reasoningeffort" => "--reasoning-effort",
             "-thinkingbudget" => "--thinking-budget",
             "-thinkingdisplay" => "--thinking-display",
+            "-webmode" => "--web-mode",
             "-enableweb" => "--enable-web",
             "-disableweb" => "--disable-web",
             _ => return arg,
@@ -193,7 +201,7 @@ fn run() -> Result<()> {
             .context("Cannot locate installation. Set LUMA_HOME or pass --home <folder>")?
             .to_owned()
     };
-    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
+    ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::SeqCst))?;
     if let Some(action) = &opt.action {
         return action.run(&home, &opt);
     }

@@ -125,10 +125,10 @@ pub fn shell(root: &Path, script: &str, timeout: u64) -> Result<String> {
     };
     drop(proc);
     let mut text = status;
-    for reader in [out, err] {
-        let data = reader
-            .join()
-            .map_err(|_| anyhow::anyhow!("Output reader stopped"))??;
+    let out_res = out.join().map_err(|_| anyhow::anyhow!("Output reader stopped"));
+    let err_res = err.join().map_err(|_| anyhow::anyhow!("Output reader stopped"));
+    for res in [out_res, err_res] {
+        let data = res??;
         if !data.is_empty() {
             text.push('\n');
             text.push_str(&String::from_utf8_lossy(&data[..data.len().min(16_000)]));
