@@ -12,7 +12,7 @@ cd local-desktop-assistant
 cargo build --release --locked
 ```
 
-**Upgrading an existing checkout?** Build once after pulling, then restart Luma. Existing model files, runtime installations, command shims, and the SQLite chat database work with the Rust version.
+**Upgrading an existing checkout?** Build once after pulling, then restart Luma. Existing model files, runtime installations, command shims, and the SQLite chat database work with the Rust version (re-run `.\target\release\luma.exe install-command` to replace older PowerShell-based shims with direct `.cmd` launchers).
 
 For a fresh installation, run the setup commands from the checkout. The runtime installer defaults to CUDA 13. Choose `--backend vulkan` or `--backend cpu` for a machine without an NVIDIA GPU.
 
@@ -96,7 +96,7 @@ luma install-runtime --backend cuda-12 --force
 luma --help                          # All native flags and setup commands
 ```
 
-The original launcher option names, including `-WorkspacePath`, `-ModelPath`, `-Model`, `-EnableWeb` and `-ThinkingBudget`, remain available. Set `LUMA_HOME` or pass `--home` if the executable lives separately from the installation’s `runtime\` and `models\` directories.
+The original launcher option names, including `-WorkspacePath`, `-ModelPath`, `-Model`, `-EnableWeb`, `-WebMode`, and `-ThinkingBudget`, remain available. Set `LUMA_HOME` or pass `--home` if the executable lives separately from the installation’s `runtime\` and `models\` directories.
 
 ## Privacy and troubleshooting
 
@@ -104,6 +104,6 @@ The original launcher option names, including `-WorkspacePath`, `-ModelPath`, `-
 - Web research requires an explicit opt-in. When enabled, the terminal displays each query or URL. Plan mode exposes only project inspection tools.
 - File tools skip linked paths, common secrets, binary files, and root `.gitignore` matches. Session database backups contain readable transcripts.
 - If the launcher asks for a binary, rebuild from the checkout with `cargo build --release --locked`. If the linker or C compiler is missing, install the Visual Studio **Desktop development with C++** workload.
-- If weights fail to load, choose the 7B, reduce `--context-length` or raise `--gpu-reserve-mib`. Missing installations can be restored with `luma install-runtime` and `luma download 7b`.
+- If weights fail to load or `llama-server` stops unexpectedly, Luma prints the server log tail and restarts the server on the next prompt; choose the 7B, reduce `--context-length`, or raise `--gpu-reserve-mib`. Missing installations can be restored with `luma install-runtime` and `luma download 7b`.
 
 [Agent architecture and design decisions](docs/agent-harness.md) · [MIT license](LICENSE)
