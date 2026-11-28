@@ -170,28 +170,52 @@ impl Agent {
         let r = self.server.as_ref().unwrap().generate(body, self.show);
         if crate::interrupted() {
             self.server.take();
+        } else if let Err(ref e) = r
+            && !e.is::<Overflow>()
+            && let Some(s) = self.server.as_mut()
+            && !s.alive()
+        {
+            let tail = s.tail();
+            self.server.take();
+            let tail = tail.trim();
+            if !tail.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "{}\nModel server stopped:\n{}",
+                    safe(&format!("{:#}", e)),
+                    safe(tail)
+                ));
+            }
         }
         r
     }
-    fn complete(&mut self, choice: &str, user: &str) -> Result<Reply> {
+    fn complete(&mut self, choice: &str, user: &str, summary: bool) -> Result<Reply> {
         let ctx = self.context();
         if self.estimate() > ctx - ctx.min(16_384) / 4 && self.compact(ctx / 2) {
             println!("{}", ui::muted("Older context compacted."));
         }
-        let mut reply = match self.generate(choice, &[]) {
-            Err(e) if e.is::<Overflow>() && self.compact(ctx / 2) => self.generate(choice, &[])?,
+        let prompt_extra = if summary {
+            vec![json!({
+                "role": "user",
+                "content": "Tool limit reached for this turn. Summarize what you verified, any changes made, and what remains without calling more tools."
+            })]
+        } else {
+            Vec::new()
+        };
+        let mut reply = match self.generate(choice, &prompt_extra) {
+            Err(e) if e.is::<Overflow>() && self.compact(ctx / 2) => {
+                self.generate(choice, &prompt_extra)?
+            }
             r => r?,
         };
-        if choice == "none" {
-            reply.message.as_object_mut().unwrap().remove("tool_calls");
-            return Ok(reply);
-        }
         let tools = self.tools();
         let allowed: HashSet<_> = tools
             .iter()
             .filter_map(|v| v["function"]["name"].as_str())
             .collect();
         history::legacy(&mut reply.message, &allowed, user, &self.ws);
+        if choice == "none" {
+            reply.message.as_object_mut().unwrap().remove("tool_calls");
+        }
         for _ in 0..2 {
             if reply.finish != "length"
                 || reply.message["tool_calls"].is_array()
@@ -208,12 +232,13 @@ impl Agent {
                 .into_iter()
                 .rev()
                 .collect::<String>();
-            let extra = [
+            let mut extra = prompt_extra.clone();
+            extra.extend([
                 json!({"role":"assistant","content":tail}),
                 json!({"role":"user","content":"Continue exactly where you stopped. Do not repeat earlier text."}),
-            ];
+            ]);
             println!("{}", ui::muted("Continuing truncated answer…"));
-            let more = match self.generate("auto", &extra) {
+            let more = match self.generate(choice, &extra) {
                 Ok(r) => r,
                 Err(e) if !crate::interrupted() => {
                     eprintln!("Continuation stopped: {e}");
@@ -223,12 +248,23 @@ impl Agent {
             };
             reply.message["content"] =
                 format!("{}{}", text, history::content(&more.message)).into();
+            if let Some(extra_think) = more.message["reasoning_content"].as_str() {
+                let combined = match reply.message["reasoning_content"].as_str() {
+                    Some(prev) if !prev.is_empty() => format!("{prev}\n{extra_think}"),
+                    _ => extra_think.to_owned(),
+                };
+                reply.message["reasoning_content"] = combined.into();
+            }
             reply.finish = more.finish;
             reply.usage = None;
-            if more.message["tool_calls"].is_array() {
+            reply.speed = more.speed.or(reply.speed);
+            if choice != "none" && more.message["tool_calls"].is_array() {
                 reply.message["tool_calls"] = more.message["tool_calls"].clone();
             }
             history::legacy(&mut reply.message, &allowed, user, &self.ws);
+            if choice == "none" {
+                reply.message.as_object_mut().unwrap().remove("tool_calls");
+            }
         }
         Ok(reply)
     }
@@ -242,6 +278,14 @@ impl Agent {
             user.chars().count() <= ctx.max(6000),
             "Message exceeds the context limit. Refer to a project file instead."
         );
+        let prev_len = self.chat.messages.len();
+        let prev_dirty = self.chat.dirty;
+        let prev_last_content = self
+            .chat
+            .messages
+            .last()
+            .filter(|m| m["role"] == "user")
+            .map(|m| history::content(m).to_owned());
         if let Some(last) = self
             .chat
             .messages
@@ -261,7 +305,27 @@ impl Agent {
             self.save(false)?;
             let summary = round == 8 || count >= 12;
             println!("\n{}", ui::accent("● Luma"));
-            let mut reply = self.complete(if summary { "none" } else { "auto" }, user)?;
+            let mut reply = match self.complete(if summary { "none" } else { "auto" }, user, summary)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    if round == 0 {
+                        if let Some(orig) = prev_last_content {
+                            if let Some(last) = self.chat.messages.get_mut(prev_len - 1) {
+                                last["content"] = orig.into();
+                            }
+                        } else {
+                            self.chat.messages.truncate(prev_len);
+                        }
+                        self.chat.dirty = self.chat.id.is_some() || prev_dirty;
+                        self.known = None;
+                        if self.chat.dirty && !self.chat.messages.is_empty() {
+                            let _ = self.save(false);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             let mut pending = Vec::new();
             if let Some(calls) = reply.message["tool_calls"].as_array_mut() {
                 for c in calls {
@@ -348,11 +412,16 @@ impl Agent {
                 println!("  {}", ui::muted(&safe(&clip(history::content(m), 160))));
                 continue;
             }
-            println!(
-                "\n{} {}",
-                ui::accent(if role == "user" { "❯" } else { "●" }),
-                safe(history::content(m))
-            );
+            let text = history::content(m);
+            if text.is_empty() && m["tool_calls"].is_array() {
+                println!("\n{}", ui::accent("●"));
+            } else {
+                println!(
+                    "\n{} {}",
+                    ui::accent(if role == "user" { "❯" } else { "●" }),
+                    safe(text)
+                );
+            }
             if let Some(cs) = m["tool_calls"].as_array() {
                 for c in cs {
                     println!(
@@ -439,9 +508,15 @@ impl Agent {
             }
             return Ok(());
         }
-        let (number, copy) = arg
-            .strip_suffix(" --here")
-            .map_or((arg, false), |n| (n.trim(), true));
+        let parts: Vec<_> = arg.split_whitespace().collect();
+        let copy = parts.contains(&"--here");
+        let target_arg = parts
+            .iter()
+            .copied()
+            .filter(|&p| p != "--here")
+            .collect::<Vec<_>>()
+            .join(" ");
+        let number = if copy { target_arg.as_str() } else { arg };
         if let Ok(n) = number.parse::<usize>() {
             if self.listed.is_none() {
                 self.listed = Some(self.store.list()?);
@@ -591,9 +666,12 @@ impl Agent {
                     println!("{}", self.ws.root.display());
                 } else {
                     let path = self.ws.root.join(arg.trim_matches(['"', '\'']));
-                    if !path.exists() && ui::confirm(&format!("Create folder {}?", path.display()))?
-                    {
-                        std::fs::create_dir_all(&path)?;
+                    if !path.exists() {
+                        if ui::confirm(&format!("Create folder {}?", path.display()))? {
+                            std::fs::create_dir_all(&path)?;
+                        } else {
+                            return Ok(true);
+                        }
                     }
                     self.switch(&path, None, false)?;
                 }
@@ -636,17 +714,29 @@ impl Agent {
                         "hide" | "off" => false,
                         _ => bail!("Use /think show or hide"),
                     };
+                    println!(
+                        "Reasoning display: {}",
+                        if self.show { "show" } else { "hide" }
+                    );
                 }
             }
             "/effort" | "/reasoning" | "/thinking-budget" => {
-                let budget = arg
-                    .strip_prefix("budget ")
-                    .or_else(|| (verb == "/thinking-budget").then_some(arg));
+                let budget = (verb == "/thinking-budget")
+                    .then_some(arg)
+                    .or_else(|| (arg == "budget").then_some(""))
+                    .or_else(|| arg.strip_prefix("budget").filter(|r| r.starts_with(char::is_whitespace)).map(str::trim));
                 if let Some(b) = budget {
+                    ensure!(!b.is_empty(), "Usage: /effort budget <0-8192>");
                     let n = b.parse::<u32>()?;
                     ensure!(n <= 8192, "Budget range is 0–8192");
                     self.opt.thinking_budget = n;
                     println!("Thinking budget {n} (0 means unlimited)");
+                    if self.opt.reasoning_effort == "none" {
+                        println!(
+                            "{}",
+                            ui::muted("Note: reasoning effort is currently none; set /effort low|medium|high to enable thinking.")
+                        );
+                    }
                 } else if let Some(v) = setting(
                     "Reasoning effort",
                     arg,
@@ -664,6 +754,13 @@ impl Agent {
                     );
                     self.opt.reasoning_effort = v;
                     self.known = None;
+                    println!("Reasoning effort: {}", self.opt.reasoning_effort);
+                    if self.model.as_ref().is_some_and(|m| !m.reasoning) {
+                        println!(
+                            "{}",
+                            ui::muted("Note: the active model does not advertise reasoning support.")
+                        );
+                    }
                 }
             }
             "/web" => {

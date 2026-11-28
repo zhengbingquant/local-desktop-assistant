@@ -73,8 +73,14 @@ pub fn confirm(prompt: &str) -> Result<bool> {
     print!("{} {} [y/N] ", accent("?"), safe(prompt));
     io::stdout().flush()?;
     let mut s = String::new();
-    io::stdin().read_line(&mut s)?;
-    Ok(matches!(s.trim().to_lowercase().as_str(), "y" | "yes"))
+    match io::stdin().read_line(&mut s) {
+        Ok(_) if !crate::interrupted() => {
+            Ok(matches!(s.trim().to_lowercase().as_str(), "y" | "yes"))
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted || crate::interrupted() => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 struct Raw;
 impl Raw {
@@ -196,8 +202,8 @@ pub fn choose(title: &str, options: &[(String, String)], current: usize) -> Resu
         }
         let done = match k.code {
             KeyCode::Esc => Some(None),
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => Some(None),
-            KeyCode::Enter => Some(matches.get(idx).map(|x| x.0)),
+            KeyCode::Char('c' | 'C') if k.modifiers.contains(KeyModifiers::CONTROL) => Some(None),
+            KeyCode::Enter if !matches.is_empty() => Some(matches.get(idx).map(|x| x.0)),
             KeyCode::Up => {
                 idx = if idx == 0 {
                     matches.len().saturating_sub(1)
@@ -389,7 +395,7 @@ pub fn prompt(
                     };
                     submit = Some(Some(text));
                 }
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char('c' | 'C') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                     if buf.is_empty() {
                         submit = Some(None)
                     } else {
@@ -398,7 +404,7 @@ pub fn prompt(
                         dismissed = false;
                     }
                 }
-                KeyCode::Char('d')
+                KeyCode::Char('d' | 'D')
                     if k.modifiers.contains(KeyModifiers::CONTROL) && buf.is_empty() =>
                 {
                     submit = Some(None)
@@ -437,7 +443,9 @@ pub fn prompt(
                     buf.remove(cursor);
                 }
                 KeyCode::Char(c)
-                    if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                    if !c.is_control()
+                        && (!k.modifiers.contains(KeyModifiers::CONTROL)
+                            || k.modifiers.contains(KeyModifiers::ALT)) =>
                 {
                     buf.insert(cursor, c);
                     cursor += 1;
@@ -449,7 +457,11 @@ pub fn prompt(
             _ => {}
         }
         if let Some(result) = submit {
-            queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            if result.is_none() {
+                queue!(out, MoveUp(1), MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            } else {
+                queue!(out, MoveToColumn(0), Clear(ClearType::FromCursorDown))?;
+            }
             if let Some(s) = &result {
                 write!(out, "{} {}\r\n", accent("❯"), safe(s).replace('\n', "\r\n"))?;
             }
@@ -468,9 +480,11 @@ fn input_event(pending: &mut std::collections::VecDeque<Event>) -> Result<Event>
     if let Event::Key(k) = first
         && k.kind != KeyEventKind::Release
     {
-        if k.code == KeyCode::Char('v')
+        if matches!(k.code, KeyCode::Char('v' | 'V'))
             && k.modifiers
                 .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+            && !(k.modifiers.contains(KeyModifiers::CONTROL)
+                && k.modifiers.contains(KeyModifiers::ALT))
         {
             return Ok(Event::Paste(
                 clipboard_win::get_clipboard_string().unwrap_or_default(),
