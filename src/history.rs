@@ -130,6 +130,19 @@ fn payload(v: &Value, allowed: &HashSet<&str>, out: &mut Vec<Value>) {
         }
     }
 }
+fn trim_param_value<'a>(name: &str, raw: &'a str) -> &'a str {
+    if matches!(name, "content" | "old_text" | "new_text") {
+        let s = raw
+            .strip_prefix("\r\n")
+            .or_else(|| raw.strip_prefix('\n'))
+            .unwrap_or(raw);
+        s.strip_suffix("\r\n")
+            .or_else(|| s.strip_suffix('\n'))
+            .unwrap_or(s)
+    } else {
+        raw.trim()
+    }
+}
 pub fn legacy(
     m: &mut Value,
     allowed: &HashSet<&str>,
@@ -142,6 +155,10 @@ pub fn legacy(
     let s = content(m);
     let mut calls = Vec::new();
     let mut spans = Vec::new();
+    let fence_spans: Vec<_> = FENCE
+        .captures_iter(s)
+        .filter_map(|c| c.get(0).map(|m| (m.range(), c[1].trim().to_owned(), c.get(2).unwrap().range())))
+        .collect();
     for c in XML.captures_iter(s) {
         let before = calls.len();
         if let Ok(v) = serde_json::from_str(&c[1]) {
@@ -151,7 +168,7 @@ pub fn legacy(
                 if allowed.contains(&f[1]) {
                     let mut a = json!({});
                     for p in PARAM.captures_iter(&f[2]) {
-                        let t = p[2].trim();
+                        let t = trim_param_value(&p[1], &p[2]);
                         a[&p[1]] = if matches!(
                             &p[1],
                             "max_entries"
@@ -161,7 +178,7 @@ pub fn legacy(
                                 | "end_line"
                                 | "timeout_seconds"
                         ) {
-                            serde_json::from_str(t).unwrap_or_else(|_| json!(t))
+                            serde_json::from_str(t.trim()).unwrap_or_else(|_| json!(t))
                         } else {
                             json!(t)
                         };
@@ -174,24 +191,38 @@ pub fn legacy(
             spans.push(c.get(0).unwrap().range());
         }
     }
-    for c in FENCE.captures_iter(s) {
-        let span = c.get(0).unwrap().range();
-        if spans.iter().any(|r| r.contains(&span.start)) {
+    for (full, lang, body_range) in &fence_spans {
+        if spans.iter().any(|r| r.start >= full.start && r.end <= full.end) {
+            // If an XML tool call was already extracted from inside this fence and nothing else remains,
+            // strip the empty fence wrapper too.
+            let body = &s[body_range.clone()];
+            let inner_start = body_range.start + (body.len() - body.trim_start().len());
+            let inner_end = body_range.end - (body.len() - body.trim_end().len());
+            if matches!(lang.as_str(), "" | "json" | "xml" | "tool_call")
+                && spans
+                    .iter()
+                    .any(|r| r.start <= inner_start && r.end >= inner_end)
+            {
+                spans.push(full.clone());
+            }
             continue;
         }
-        if matches!(c[1].trim(), "" | "json" | "tool_call")
-            && let Ok(v) = serde_json::from_str(c[2].trim())
+        if matches!(lang.as_str(), "" | "json" | "tool_call")
+            && let Ok(v) = serde_json::from_str(s[body_range.clone()].trim())
         {
             let before = calls.len();
             payload(&v, allowed, &mut calls);
             if before < calls.len() {
-                spans.push(span);
+                spans.push(full.clone());
             }
         }
     }
     for c in INLINE.captures_iter(s) {
         let start = c.get(0).unwrap().start();
-        if !allowed.contains(&c[1]) || spans.iter().any(|r| r.contains(&start)) {
+        if !allowed.contains(&c[1])
+            || spans.iter().any(|r| r.contains(&start))
+            || fence_spans.iter().any(|(r, _, _)| r.contains(&start))
+        {
             continue;
         }
         let args_start = c.get(2).unwrap().start();
@@ -300,7 +331,7 @@ pub fn compact(msgs: &mut Vec<Value>, target: usize) -> bool {
                     let which = a["path"].as_str().or(a["command"].as_str()).unwrap_or("");
                     notes.push(format!(
                         "Requested {} {}",
-                        c["function"]["name"],
+                        c["function"]["name"].as_str().unwrap_or(""),
                         clip(which, 120)
                     ));
                 }
@@ -316,40 +347,73 @@ pub fn compact(msgs: &mut Vec<Value>, target: usize) -> bool {
         msgs.splice(..start,[json!({"role":"user","content":summary}),json!({"role":"assistant","content":"Understood. I will continue from this summary."})]);
         changed = true;
     }
-    if estimate(msgs) > target {
+    let mut est = estimate(msgs);
+    if est > target {
         for m in msgs.iter_mut() {
-            if let Some(obj) = m.as_object_mut() {
-                changed |= obj.remove("reasoning_content").is_some();
+            if let Some(obj) = m.as_object_mut()
+                && let Some(r) = obj.remove("reasoning_content")
+            {
+                est = est.saturating_sub(r.as_str().map_or(0, str::len) / 3);
+                changed = true;
             }
         }
-        for i in 0..msgs.len() {
-            if estimate(msgs) <= target {
-                break;
+        let truncate_tools = |msgs: &mut Vec<Value>, est: &mut usize, cap: usize, skip_tail: usize, changed: &mut bool| {
+            let limit = msgs.len().saturating_sub(skip_tail);
+            for m in &mut msgs[..limit] {
+                if *est <= target {
+                    break;
+                }
+                if m["role"] == "tool" {
+                    let text = content(m);
+                    if text.chars().count() > cap + 100 {
+                        let old_len = text.len();
+                        let next = format!("{}\n[older tool output truncated]", clip(text, cap));
+                        *est = est.saturating_sub(old_len.saturating_sub(next.len()) / 3);
+                        m["content"] = next.into();
+                        *changed = true;
+                    }
+                }
             }
-            if msgs[i]["role"] == "tool" && content(&msgs[i]).chars().count() > 1600 {
-                msgs[i]["content"] = format!(
-                    "{}\n[older tool output truncated]",
-                    clip(content(&msgs[i]), 1500)
-                )
-                .into();
-                changed = true;
+        };
+        truncate_tools(msgs, &mut est, 1500, 0, &mut changed);
+        if estimate(msgs) > target {
+            est = estimate(msgs);
+            truncate_tools(msgs, &mut est, 400, 2, &mut changed);
+            let limit = msgs.len().saturating_sub(2);
+            for m in &mut msgs[..limit] {
+                if est <= target {
+                    break;
+                }
+                if m["role"] == "assistant" {
+                    let text = content(m);
+                    if text.chars().count() > 700 {
+                        let old_len = text.len();
+                        let next = format!("{}\n[older reply truncated]", clip(text, 600));
+                        est = est.saturating_sub(old_len.saturating_sub(next.len()) / 3);
+                        m["content"] = next.into();
+                        changed = true;
+                    }
+                }
             }
         }
     }
     changed
 }
 
+pub enum Chunk {
+    Text(String),
+    Think(String),
+}
 // Keep a partial marker between chunks. Ordinary code streams immediately; a
 // JSON/XML-looking fence is held until we can distinguish an answer from a call.
 pub struct Display<'a> {
     buffer: String,
     end: &'static str,
-    show: bool,
     allowed: HashSet<&'a str>,
     fence_header: Option<String>,
 }
 impl<'a> Display<'a> {
-    pub fn new(show: bool, tools: &'a Value) -> Self {
+    pub fn new(tools: &'a Value) -> Self {
         let allowed = tools
             .as_array()
             .into_iter()
@@ -359,18 +423,20 @@ impl<'a> Display<'a> {
         Self {
             buffer: String::new(),
             end: "",
-            show,
             allowed,
             fence_header: None,
         }
     }
-    pub fn feed(&mut self, s: &str, final_chunk: bool) {
+    pub fn is_thinking(&self) -> bool {
+        self.end == "</think>"
+    }
+    pub fn feed(&mut self, s: &str, final_chunk: bool, out: &mut Vec<Chunk>) {
         self.buffer.push_str(s);
         loop {
             if self.end == "header" {
                 let Some(i) = self.buffer.find('\n') else {
-                    if final_chunk {
-                        print!("```{}", safe(&self.buffer));
+                    if final_chunk && !self.buffer.is_empty() {
+                        out.push(Chunk::Text(format!("```{}", safe(&self.buffer))));
                         self.buffer.clear();
                     }
                     break;
@@ -380,13 +446,13 @@ impl<'a> Display<'a> {
                 if matches!(header.trim(), "" | "json" | "xml" | "tool_call") {
                     self.fence_header = Some(header);
                 } else {
-                    print!("```{}", safe(&header));
+                    out.push(Chunk::Text(format!("```{}", safe(&header))));
                 }
             }
             if let Some(header) = &self.fence_header {
                 let inner = self.buffer.trim_start();
                 if !inner.is_empty() && !inner.starts_with(['{', '[', '<']) {
-                    print!("```{}", safe(header));
+                    out.push(Chunk::Text(format!("```{}", safe(header))));
                     self.fence_header = None;
                 } else if let Some(i) = self
                     .buffer
@@ -400,7 +466,12 @@ impl<'a> Display<'a> {
                     }
                     let close = if i < self.buffer.len() { "```" } else { "" };
                     if found.is_empty() && !body.trim_start().starts_with("<tool_call>") {
-                        print!("```{}{}{}", safe(header), safe(body), close);
+                        out.push(Chunk::Text(format!(
+                            "```{}{}{}",
+                            safe(header),
+                            safe(body),
+                            close
+                        )));
                     }
                     self.buffer.drain(..i + close.len());
                     self.fence_header = None;
@@ -440,16 +511,18 @@ impl<'a> Display<'a> {
                 (len - held, None)
             };
             let piece = safe(&self.buffer[..end]);
-            if self.end.is_empty() || self.end == "```" {
-                print!("{piece}");
-            } else if self.end == "</think>" && self.show {
-                print!("{}", crate::ui::muted(&piece));
+            if !piece.is_empty() {
+                if self.end.is_empty() || self.end == "```" {
+                    out.push(Chunk::Text(piece));
+                } else if self.end == "</think>" {
+                    out.push(Chunk::Think(piece));
+                }
             }
             self.buffer.drain(..end + marker.map_or(0, str::len));
             let Some(m) = marker else { break };
             self.end = match m {
                 "```" if self.end == "```" => {
-                    print!("```");
+                    out.push(Chunk::Text("```".into()));
                     ""
                 }
                 "```" => "header",

@@ -41,12 +41,15 @@ impl Server {
         let exe = home.join("runtime/llama.cpp/llama-server.exe");
         ensure!(
             exe.is_file(),
-            "Missing llama-server. Run scripts/install-runtime.ps1."
+            "Missing llama-server. Run luma install-runtime (or scripts/install-runtime.ps1)."
         );
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let key = Uuid::new_v4().simple().to_string();
         let logs = tempfile::tempdir()?;
-        let log = File::create(logs.path().join("server.log"))?;
+        let log = File::options()
+            .create(true)
+            .append(true)
+            .open(logs.path().join("server.log"))?;
         let mut cmd = Command::new(&exe);
         cmd.current_dir(exe.parent().unwrap())
             .arg("--model")
@@ -145,7 +148,10 @@ impl Server {
         }
         Ok(server)
     }
-    fn tail(&self) -> String {
+    pub fn alive(&mut self) -> bool {
+        self.process.child.try_wait().ok().flatten().is_none()
+    }
+    pub fn tail(&self) -> String {
         let mut s = Vec::new();
         if let Ok(mut f) = File::open(self.logs.path().join("server.log")) {
             if let Ok(meta) = f.metadata() {
@@ -209,7 +215,44 @@ impl Server {
         let mut finish = None;
         let mut usage = None;
         let mut speed = None;
-        let mut display = crate::history::Display::new(show, &body["tools"]);
+        let mut display = crate::history::Display::new(&body["tools"]);
+        let mut pieces = Vec::new();
+        let mut status_shown = false;
+        let mut printed_any = false;
+        let mut last_was_think = false;
+        let emit = |pieces: &mut Vec<crate::history::Chunk>,
+                    status_shown: &mut bool,
+                    printed_any: &mut bool,
+                    last_was_think: &mut bool| {
+            for piece in pieces.drain(..) {
+                match piece {
+                    crate::history::Chunk::Think(t) => {
+                        if show {
+                            print!("{}", crate::ui::muted(&t));
+                            *last_was_think = true;
+                            *printed_any = true;
+                        } else if !*printed_any && !*status_shown {
+                            print!("{}", crate::ui::muted("Thinking…"));
+                            *status_shown = true;
+                        }
+                    }
+                    crate::history::Chunk::Text(t) => {
+                        if *status_shown {
+                            print!("\r           \r");
+                            *status_shown = false;
+                        }
+                        if *last_was_think {
+                            if !t.starts_with("\n\n") {
+                                print!("{}", if t.starts_with('\n') { "\n" } else { "\n\n" });
+                            }
+                            *last_was_think = false;
+                        }
+                        print!("{t}");
+                        *printed_any = true;
+                    }
+                }
+            }
+        };
         loop {
             ensure!(!crate::interrupted(), "Generation interrupted");
             let v = match rx.recv_timeout(Duration::from_millis(60)) {
@@ -234,22 +277,29 @@ impl Server {
                 finish = Some(s.to_owned());
             }
             let d = &ch["delta"];
-            if let Some(s) = d["reasoning_content"].as_str().or(d["reasoning"].as_str()) {
+            if let Some(s) = d["reasoning_content"].as_str().or(d["reasoning"].as_str())
+                && !s.is_empty()
+            {
                 reasoning.push_str(s);
-                if show {
-                    print!("{}", crate::ui::muted(&safe(s)));
-                }
+                pieces.push(crate::history::Chunk::Think(safe(s)));
+                emit(&mut pieces, &mut status_shown, &mut printed_any, &mut last_was_think);
             }
             if let Some(s) = d["content"].as_str() {
                 content.push_str(s);
-                display.feed(s, false);
+                display.feed(s, false, &mut pieces);
+                if pieces.is_empty() && !show && display.is_thinking() && !printed_any && !status_shown
+                {
+                    print!("{}", crate::ui::muted("Thinking…"));
+                    status_shown = true;
+                }
+                emit(&mut pieces, &mut status_shown, &mut printed_any, &mut last_was_think);
             }
             if let Some(parts) = d["tool_calls"].as_array() {
                 for frag in parts {
                     let call = calls
                         .entry(frag["index"].as_u64().unwrap_or(0))
                         .or_default();
-                    if let Some(id) = frag["id"].as_str() {
+                    if let Some(id) = frag["id"].as_str().filter(|id| !id.is_empty()) {
                         call.0 = id.to_owned();
                     }
                     if let Some(n) = frag["function"]["name"].as_str() {
@@ -265,8 +315,15 @@ impl Server {
             }
             std::io::stdout().flush()?;
         }
-        display.feed("", true);
-        println!();
+        display.feed("", true, &mut pieces);
+        emit(&mut pieces, &mut status_shown, &mut printed_any, &mut last_was_think);
+        if status_shown {
+            print!("\r           \r");
+        }
+        if printed_any {
+            println!();
+        }
+        std::io::stdout().flush()?;
         let finish = finish.context("Incomplete generation. Partial tool calls were discarded.")?;
         let mut message = json!({"role":"assistant","content":content});
         if !reasoning.is_empty() {
