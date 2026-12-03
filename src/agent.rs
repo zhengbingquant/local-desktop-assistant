@@ -32,7 +32,7 @@ pub struct Agent {
     known: Option<(usize, usize)>,
 }
 impl Agent {
-    pub fn open(opt: Options, home: PathBuf) -> Result<Self> {
+    pub fn open(mut opt: Options, home: PathBuf) -> Result<Self> {
         let ws = Workspace::open(&opt.workspace)?;
         let mut store = Store::open()?;
         store.import_workspace(&ws.root);
@@ -41,6 +41,27 @@ impl Agent {
         } else {
             Chat::default()
         };
+        let args: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
+        let has_flag = |names: &[&str]| {
+            args.iter()
+                .any(|a| names.iter().any(|n| a == n || a.starts_with(&format!("{n}="))))
+        };
+        if !has_flag(&["--reasoning-effort", "-reasoningeffort"])
+            && let Some(saved) = store.get_pref("reasoning_effort")
+        {
+            opt.reasoning_effort = saved;
+        }
+        if !has_flag(&["--kv-cache-type", "-kvcachetype"])
+            && let Some(saved) = store.get_pref("kv_cache_type")
+        {
+            opt.kv_cache_type = saved;
+        }
+        let mut show = opt.thinking_display == "show";
+        if !has_flag(&["--thinking-display", "-thinkingdisplay"])
+            && let Some(saved) = store.get_pref("thinking_display")
+        {
+            show = saved == "show";
+        }
         let model = match model::resolve(&home, &opt.model).and_then(|p| Model::inspect(p, &opt)) {
             Ok(m) => Some(m),
             Err(e) if opt.model == "auto" => {
@@ -51,7 +72,11 @@ impl Agent {
         };
         let guidance = ws.guidance();
         let web = opt.enable_web || (!opt.disable_web && opt.web_mode == "auto");
-        let show = opt.thinking_display == "show";
+        let mode = if opt.dangerously_skip_permissions {
+            Mode::Full
+        } else {
+            Mode::Ask
+        };
         Ok(Self {
             opt,
             home,
@@ -61,7 +86,7 @@ impl Agent {
             listed: None,
             model,
             server: None,
-            mode: Mode::Ask,
+            mode,
             web,
             show,
             schemas: serde_json::from_str(include_str!("tools.json"))?,
@@ -132,12 +157,24 @@ impl Agent {
             false
         }
     }
+    fn preload(&mut self) {
+        if self.server.is_some() {
+            return;
+        }
+        if let Some(m) = &self.model
+            && let Ok(s) = Server::spawn(&self.home, &self.opt, m)
+        {
+            self.server = Some(s);
+        }
+    }
     fn generate(&mut self, choice: &str, extra: &[Value]) -> Result<Reply> {
         let m = self
             .model
             .as_ref()
             .context("Download a model or select one with /model")?;
-        if self.server.is_none() {
+        if let Some(s) = self.server.as_mut() {
+            s.wait_ready(&m.name)?;
+        } else {
             self.server = Some(Server::start(&self.home, &self.opt, m)?);
         }
         let mut messages = vec![json!({"role":"system","content":self.system()})];
@@ -158,10 +195,14 @@ impl Agent {
             "temperature": m.temp, "top_p": m.top_p, "top_k": m.top_k
         });
         if m.reasoning {
-            if self.opt.reasoning_effort == "none" {
+            if matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
                 body["chat_template_kwargs"] = json!({"enable_thinking":false});
             } else {
-                body["reasoning_effort"] = json!(self.opt.reasoning_effort);
+                let mapped = m.template_effort(&self.opt.reasoning_effort);
+                body["chat_template_kwargs"] = json!({
+                    "enable_thinking": true,
+                    "reasoning_effort": mapped
+                });
                 if self.opt.thinking_budget > 0 {
                     body["thinking_budget_tokens"] = self.opt.thinking_budget.into();
                 }
@@ -598,20 +639,67 @@ impl Agent {
             .split_once(char::is_whitespace)
             .map_or((line, ""), |(c, a)| (c, a.trim()));
         match verb.to_lowercase().as_str() {
-            "/" | "/help" => ui::help(),
+            "/" | "/?" | "/help" => ui::help(),
             "/exit" | "/quit" => {
                 self.save(false)?;
                 return Ok(false);
             }
             "/cls" | "/clear-screen" => ui::clear()?,
-            "/new" | "/clear" => {
+            "/new" | "/clear" | "/reset" => {
                 self.save(false)?;
                 self.store.select(&self.ws.root, None)?;
                 self.chat = Chat::default();
                 self.known = None;
                 println!("Fresh conversation. Previous chats are in /resume.");
             }
-            "/resume" | "/restore" => self.resume(arg)?,
+            "/resume" | "/restore" | "/continue" => self.resume(arg)?,
+            "/status" => {
+                let quant = self.model.as_ref().map_or("-", |m| m.quant.as_str());
+                let est = self
+                    .model
+                    .as_ref()
+                    .map_or(0.0, |m| m.estimate_tok_s(&self.opt.kv_cache_type));
+                println!(
+                    "Model       {} ({quant})\nKV cache    {}\nEffort      {} (~{est:.1} tok/s est.)\nThinking    {}\nMode        {}\nContext     {} / {} tokens\nWorkspace   {}",
+                    self.name(),
+                    self.opt.kv_cache_type,
+                    self.opt.reasoning_effort,
+                    if self.show { "show process" } else { "compact \"Thinking…\"" },
+                    self.mode.label(),
+                    self.estimate(),
+                    self.context(),
+                    self.ws.root.display()
+                );
+            }
+            "/cost" | "/stats" | "/usage" => {
+                let est = self
+                    .model
+                    .as_ref()
+                    .map_or(0.0, |m| m.estimate_tok_s(&self.opt.kv_cache_type));
+                println!(
+                    "Local session ($0.00) · {} messages · {} / {} ctx tokens · ~{est:.1} tok/s est.",
+                    self.chat.messages.len(),
+                    self.estimate(),
+                    self.context()
+                );
+            }
+            "/config" | "/settings" => {
+                let items = vec![
+                    ("Thinking display".into(), if self.show { "show".into() } else { "Thinking…".into() }),
+                    ("Effort & quantization".into(), self.opt.reasoning_effort.clone()),
+                    ("Model".into(), self.name().to_owned()),
+                    ("Permission mode".into(), self.mode.label().to_owned()),
+                ];
+                if let Some(i) = ui::choose("Configuration", &items, 0)? {
+                    match i {
+                        0 => return self.command("/think"),
+                        1 => return self.command("/effort"),
+                        2 => return self.command("/model"),
+                        3 => return self.command("/permissions"),
+                        _ => {}
+                    }
+                }
+            }
             "/save" | "/snapshot" => {
                 self.save(true)?;
                 println!("Conversation saved.");
@@ -699,26 +787,29 @@ impl Agent {
                     println!("{} mode", self.mode.label());
                 }
             }
-            "/think" | "/thinking" | "/thought" => {
-                if let Some(v) = setting(
-                    "Reasoning display",
-                    arg,
-                    if self.show { "show" } else { "hide" },
-                    &[
-                        ("show", "Display reasoning"),
-                        ("hide", "Display the answer only"),
-                    ],
-                )? {
-                    self.show = match v.as_str() {
-                        "show" | "on" => true,
-                        "hide" | "off" => false,
-                        _ => bail!("Use /think show or hide"),
-                    };
-                    println!(
-                        "Reasoning display: {}",
-                        if self.show { "show" } else { "hide" }
-                    );
+            "/think" | "/thinking" | "/thought" | "/verbose" => {
+                let next = match arg.to_lowercase().as_str() {
+                    "" => !self.show,
+                    "show" | "on" | "true" | "verbose" => true,
+                    "hide" | "off" | "false" | "compact" => false,
+                    _ => bail!("Use /think [on|off|show|hide]"),
+                };
+                self.show = next;
+                if next && matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
+                    self.opt.reasoning_effort = "low".into();
+                    let _ = self.store.set_pref("reasoning_effort", "low");
                 }
+                let _ = self
+                    .store
+                    .set_pref("thinking_display", if self.show { "show" } else { "hide" });
+                println!(
+                    "Thinking display: {}",
+                    if self.show {
+                        "show (streaming thinking process)"
+                    } else {
+                        "hidden (compact \"Thinking…\" indicator)"
+                    }
+                );
             }
             "/effort" | "/reasoning" | "/thinking-budget" => {
                 let budget = (verb == "/thinking-budget")
@@ -731,35 +822,78 @@ impl Agent {
                     ensure!(n <= 8192, "Budget range is 0–8192");
                     self.opt.thinking_budget = n;
                     println!("Thinking budget {n} (0 means unlimited)");
-                    if self.opt.reasoning_effort == "none" {
+                    if matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
                         println!(
                             "{}",
-                            ui::muted("Note: reasoning effort is currently none; set /effort low|medium|high to enable thinking.")
+                            ui::muted("Note: reasoning effort is currently off; set /effort low|medium|high to enable thinking.")
                         );
                     }
-                } else if let Some(v) = setting(
-                    "Reasoning effort",
-                    arg,
-                    &self.opt.reasoning_effort,
-                    &[
-                        ("none", "Direct answers"),
-                        ("low", "Brief reasoning"),
-                        ("medium", "Balanced reasoning"),
-                        ("high", "Deep reasoning"),
-                    ],
-                )? {
-                    ensure!(
-                        matches!(v.as_str(), "none" | "low" | "medium" | "high"),
-                        "Use /effort none|low|medium|high or /effort budget N"
-                    );
-                    self.opt.reasoning_effort = v;
-                    self.known = None;
-                    println!("Reasoning effort: {}", self.opt.reasoning_effort);
-                    if self.model.as_ref().is_some_and(|m| !m.reasoning) {
+                } else {
+                    let (low_desc, high_desc, med_desc, off_desc) = if let Some(m) = &self.model {
+                        let low_est = m.estimate_tok_s("q4_0");
+                        let high_est = m.estimate_tok_s("q8_0");
+                        let q8_est = m.estimate_quant_tok_s(8.5, "q8_0");
+                        (
+                            format!("Brief thinking · lower quant ({} + q4_0 KV) · ~{low_est:.1} tok/s est.", m.quant),
+                            format!("Deep thinking · high quant (q8_0 KV on {}; Q8_0 ~{q8_est:.1} tok/s) · ~{high_est:.1} tok/s est.", m.quant),
+                            format!("Balanced thinking · {} + q8_0 KV · ~{high_est:.1} tok/s est.", m.quant),
+                            format!("Direct answers (no thinking) · q4_0 KV · ~{low_est:.1} tok/s est."),
+                        )
+                    } else {
+                        (
+                            "Brief thinking · lower quantization".into(),
+                            "Deep thinking · Q8 quantization".into(),
+                            "Balanced thinking".into(),
+                            "Direct answers (no thinking)".into(),
+                        )
+                    };
+                    let opts = [
+                        ("low", low_desc.as_str()),
+                        ("high", high_desc.as_str()),
+                        ("medium", med_desc.as_str()),
+                        ("off", off_desc.as_str()),
+                    ];
+                    let current = if self.opt.reasoning_effort == "none" {
+                        "off"
+                    } else {
+                        self.opt.reasoning_effort.as_str()
+                    };
+                    if let Some(v) = setting("Thinking effort & quantization", arg, current, &opts)? {
+                        let normalized = match v.as_str() {
+                            "none" | "off" => "off",
+                            "low" | "fast" | "q4" => "low",
+                            "medium" | "med" => "medium",
+                            "high" | "xhigh" | "max" | "q8" => "high",
+                            _ => bail!("Use /effort off|low|medium|high or /effort budget N"),
+                        };
+                        let next_kv = match normalized {
+                            "off" | "low" => "q4_0",
+                            _ => "q8_0",
+                        };
+                        let kv_changed = self.opt.kv_cache_type != next_kv;
+                        self.opt.kv_cache_type = next_kv.to_owned();
+                        self.opt.reasoning_effort = normalized.to_owned();
+                        let _ = self.store.set_pref("reasoning_effort", &self.opt.reasoning_effort);
+                        let _ = self.store.set_pref("kv_cache_type", &self.opt.kv_cache_type);
+                        if kv_changed {
+                            self.server.take();
+                            self.preload();
+                        }
+                        self.known = None;
+                        let est = self
+                            .model
+                            .as_ref()
+                            .map_or(0.0, |m| m.estimate_tok_s(&self.opt.kv_cache_type));
                         println!(
-                            "{}",
-                            ui::muted("Note: the active model does not advertise reasoning support.")
+                            "Effort: {} · KV {} · ~{est:.1} tok/s est.",
+                            self.opt.reasoning_effort, self.opt.kv_cache_type
                         );
+                        if self.model.as_ref().is_some_and(|m| !m.reasoning) {
+                            println!(
+                                "{}",
+                                ui::muted("Note: the active model does not advertise reasoning support.")
+                            );
+                        }
                     }
                 }
             }
@@ -794,24 +928,53 @@ impl Agent {
         }
         println!(
             "{}",
-            ui::muted("  / commands   shift+tab modes   ctrl+c interrupt")
+            ui::muted("  / commands   shift+tab modes   ctrl+o thinking   ctrl+c interrupt")
         );
+        if self.mode == Mode::Full {
+            println!(
+                "  {}",
+                ui::accent("⚠ bypass permissions active (--dangerously-skip-permissions) · Shift+Tab to exit")
+            );
+        }
+        self.preload();
         let mut input_history = Vec::new();
         loop {
             crate::reset_interrupt();
             let name = self.name().to_owned();
+            let effort_badge = match &self.model {
+                Some(m) => format!(
+                    "effort: {} (~{:.1} tok/s)",
+                    self.opt.reasoning_effort,
+                    m.estimate_tok_s(&self.opt.kv_cache_type)
+                ),
+                None => format!("effort: {}", self.opt.reasoning_effort),
+            };
             let state = format!(
                 "{:.0}% context",
                 100.0 * self.estimate() as f64 / self.context() as f64
             );
             let before = self.mode;
-            let Some(s) = ui::prompt(&mut self.mode, &name, &state, self.web, &input_history)?
+            let before_show = self.show;
+            let Some(s) = ui::prompt(
+                &mut self.mode,
+                &mut self.show,
+                &name,
+                &effort_badge,
+                &state,
+                self.web,
+                &input_history,
+            )?
             else {
                 self.save(false)?;
                 return Ok(());
             };
             if before != self.mode {
                 self.known = None;
+            }
+            if before_show != self.show {
+                let _ = self
+                    .store
+                    .set_pref("thinking_display", if self.show { "show" } else { "hide" });
             }
             let line = s.trim();
             if line.is_empty() {

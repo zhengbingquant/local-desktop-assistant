@@ -127,23 +127,160 @@ pub struct Model {
     pub temp: f64,
     pub top_p: f64,
     pub top_k: u64,
+    pub quant: String,
+    pub bpw: f64,
+    pub size_bytes: u64,
+    pub block_count: u64,
+    pub vram_mib: u64,
+    pub supported_efforts: Vec<String>,
 }
+
+fn detect_quant(file_type: Option<u64>, file_name: &str) -> (String, f64) {
+    let from_ft = file_type.and_then(|ft| match ft {
+        0 => Some(("F32", 32.0)),
+        1 => Some(("F16", 16.0)),
+        2 => Some(("Q4_0", 4.5)),
+        3 => Some(("Q4_1", 5.0)),
+        7 => Some(("Q8_0", 8.5)),
+        8 => Some(("Q5_0", 5.5)),
+        9 => Some(("Q5_1", 6.0)),
+        10 => Some(("Q2_K", 3.0)),
+        11 => Some(("Q3_K_S", 3.5)),
+        12 => Some(("Q3_K_M", 3.9)),
+        13 => Some(("Q3_K_L", 4.3)),
+        14 => Some(("Q4_K_S", 4.6)),
+        15 => Some(("Q4_K_M", 4.95)),
+        16 => Some(("Q5_K_S", 5.5)),
+        17 => Some(("Q5_K_M", 5.7)),
+        18 => Some(("Q6_K", 6.6)),
+        25 => Some(("IQ4_NL", 4.5)),
+        30 => Some(("IQ4_XS", 4.3)),
+        32 => Some(("BF16", 16.0)),
+        _ => None,
+    });
+    let upper = file_name.to_ascii_uppercase();
+    let from_name = [
+        ("UD-Q8_K_XL", 8.5),
+        ("UD-Q6_K_XL", 6.7),
+        ("UD-Q4_K_XL", 5.1),
+        ("Q8_0", 8.5),
+        ("Q6_K", 6.6),
+        ("Q5_K_M", 5.7),
+        ("Q4_K_M", 4.95),
+        ("Q4_0", 4.5),
+        ("Q3_K_M", 3.9),
+        ("BF16", 16.0),
+    ]
+    .into_iter()
+    .find(|(tag, _)| upper.contains(tag));
+    match (from_name, from_ft) {
+        (Some((t, b)), _) if t.starts_with("UD-") => (t.to_owned(), b),
+        (_, Some((t, b))) => (t.to_owned(), b),
+        (Some((t, b)), None) => (t.to_owned(), b),
+        (None, None) => ("GGUF".to_owned(), 5.0),
+    }
+}
+
 impl Model {
+    pub fn estimate_tok_s(&self, kv_cache: &str) -> f64 {
+        self.estimate_for_bytes(self.size_bytes, kv_cache)
+    }
+
+    pub fn estimate_quant_tok_s(&self, target_bpw: f64, kv_cache: &str) -> f64 {
+        let ratio = (target_bpw / self.bpw.max(1.0)).clamp(0.25, 4.0);
+        self.estimate_for_bytes(((self.size_bytes as f64) * ratio) as u64, kv_cache)
+    }
+
+    fn estimate_for_bytes(&self, bytes: u64, kv_cache: &str) -> f64 {
+        if bytes == 0 {
+            return 0.0;
+        }
+        let blocks = self.block_count.max(1) as f64;
+        let size_gb = bytes as f64 / 1_000_000_000.0;
+        let size_mib = bytes as f64 / (1024.0 * 1024.0);
+        let gpu_layers = if self.vram_mib > 750 {
+            let reserve = match kv_cache {
+                "q4_0" => 680.0,
+                "q8_0" => 850.0,
+                _ => 1150.0,
+            };
+            let avail = (self.vram_mib as f64 - reserve).max(0.0);
+            let per_layer = (size_mib / blocks).max(1.0);
+            (avail / per_layer).floor().min(blocks)
+        } else {
+            0.0
+        };
+        let gpu_frac = (gpu_layers / blocks).clamp(0.0, 1.0);
+        let cpu_bw = 54.0;
+        let gpu_bw = if self.vram_mib >= 16_000 {
+            420.0
+        } else if self.vram_mib >= 10_000 {
+            260.0
+        } else {
+            165.0
+        };
+        let sec = (size_gb * (1.0 - gpu_frac)) / cpu_bw + (size_gb * gpu_frac) / gpu_bw;
+        if sec <= 0.0 {
+            return 0.0;
+        }
+        let kv_factor = match kv_cache {
+            "q4_0" => 1.03,
+            "q8_0" => 1.00,
+            _ => 0.96,
+        };
+        let mtp = if self.spec == "draft-mtp" { 1.28 } else { 1.0 };
+        ((1.0 / sec) * kv_factor * mtp).clamp(0.2, 500.0)
+    }
+
+    pub fn template_effort(&self, effort: &str) -> &'static str {
+        match effort {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => {
+                if self.supported_efforts.iter().any(|s| s == "high") {
+                    "high"
+                } else if self.supported_efforts.iter().any(|s| s == "xhigh") {
+                    "xhigh"
+                } else {
+                    "high"
+                }
+            }
+            _ => "low",
+        }
+    }
+
     pub fn inspect(path: PathBuf, opt: &Options) -> Result<Self> {
         let m = crate::gguf::metadata(&path, None)
             .with_context(|| format!("Cannot read {}", path.display()))?;
         let get = |key: &str| m.get(key).unwrap_or(&Value::Null);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let file_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
         let name = get("general.name").as_str().unwrap_or(&stem).to_owned();
         let arch = get("general.architecture").as_str().unwrap_or("");
-        let reasoning = get("tokenizer.chat_template").as_str().map_or_else(
-            || {
-                ["qwen3", "thinking", "reasoning", "deepseek-r1"]
-                    .iter()
-                    .any(|s| stem.to_lowercase().contains(s))
-            },
-            |t| t.contains("<think>") || t.contains("enable_thinking"),
-        );
+        let template = get("tokenizer.chat_template").as_str().unwrap_or("");
+        let reasoning = if !template.is_empty() {
+            template.contains("<think>") || template.contains("enable_thinking")
+        } else {
+            ["qwen3", "thinking", "reasoning", "deepseek-r1"]
+                .iter()
+                .any(|s| stem.to_lowercase().contains(s))
+        };
+        let mut supported_efforts = Vec::new();
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            if template.contains(&format!("'{level}'")) || template.contains(&format!("\"{level}\""))
+            {
+                supported_efforts.push(level.to_owned());
+            }
+        }
+        let block_count = get(&format!("{arch}.block_count"))
+            .as_u64()
+            .filter(|n| *n > 0)
+            .unwrap_or(32);
+        let (quant, bpw) = detect_quant(get("general.file_type").as_u64(), &file_name);
         let size = path.metadata()?.len();
         let smi = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32/nvidia-smi.exe"))
@@ -214,6 +351,12 @@ impl Model {
             top_k: get("general.sampling.top_k")
                 .as_u64()
                 .unwrap_or(if reasoning { 20 } else { 40 }),
+            quant,
+            bpw,
+            size_bytes: size,
+            block_count,
+            vram_mib: vram,
+            supported_efforts,
         })
     }
 }

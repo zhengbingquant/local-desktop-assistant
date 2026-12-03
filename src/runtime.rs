@@ -35,9 +35,11 @@ pub struct Server {
     client: Client,
     url: String,
     key: String,
+    started: Instant,
+    ready: bool,
 }
 impl Server {
-    pub fn start(home: &Path, opt: &Options, m: &Model) -> Result<Self> {
+    pub fn spawn(home: &Path, opt: &Options, m: &Model) -> Result<Self> {
         let exe = home.join("runtime/llama.cpp/llama-server.exe");
         ensure!(
             exe.is_file(),
@@ -110,28 +112,46 @@ impl Server {
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(3600))
             .build()?;
-        let mut server = Self {
+        Ok(Self {
             process: Process::start(&mut cmd)?,
             logs,
             client,
             url: format!("http://127.0.0.1:{port}"),
             key,
-        };
-        println!("Loading {} locally…", safe(&m.name));
-        let start = Instant::now();
+            started: Instant::now(),
+            ready: false,
+        })
+    }
+    pub fn wait_ready(&mut self, name: &str) -> Result<()> {
+        if self.ready {
+            return Ok(());
+        }
+        if let Ok(resp) = self
+            .client
+            .get(format!("{}/health", self.url))
+            .bearer_auth(&self.key)
+            .timeout(Duration::from_millis(500))
+            .send()
+            && resp.status().is_success()
+        {
+            self.ready = true;
+            return Ok(());
+        }
+        println!("Loading {} locally…", safe(name));
         loop {
             ensure!(!crate::interrupted(), "Loading interrupted");
-            if server.process.child.try_wait()?.is_some() {
-                bail!("Model server stopped:\n{}", safe(&server.tail()));
+            if self.process.child.try_wait()?.is_some() {
+                bail!("Model server stopped:\n{}", safe(&self.tail()));
             }
-            if let Ok(resp) = server
+            if let Ok(resp) = self
                 .client
-                .get(format!("{}/health", server.url))
-                .bearer_auth(&server.key)
+                .get(format!("{}/health", self.url))
+                .bearer_auth(&self.key)
                 .timeout(Duration::from_secs(2))
                 .send()
             {
                 if resp.status().is_success() {
+                    self.ready = true;
                     break;
                 }
                 ensure!(
@@ -141,11 +161,16 @@ impl Server {
                 );
             }
             ensure!(
-                start.elapsed() < Duration::from_secs(900),
+                self.started.elapsed() < Duration::from_secs(900),
                 "Model server startup timed out"
             );
             std::thread::sleep(Duration::from_millis(200));
         }
+        Ok(())
+    }
+    pub fn start(home: &Path, opt: &Options, m: &Model) -> Result<Self> {
+        let mut server = Self::spawn(home, opt, m)?;
+        server.wait_ready(&m.name)?;
         Ok(server)
     }
     pub fn alive(&mut self) -> bool {
@@ -220,25 +245,44 @@ impl Server {
         let mut status_shown = false;
         let mut printed_any = false;
         let mut last_was_think = false;
+        let mut think_header = false;
+        let mut think_started: Option<Instant> = None;
         let emit = |pieces: &mut Vec<crate::history::Chunk>,
                     status_shown: &mut bool,
                     printed_any: &mut bool,
-                    last_was_think: &mut bool| {
+                    last_was_think: &mut bool,
+                    think_header: &mut bool,
+                    think_started: &mut Option<Instant>| {
             for piece in pieces.drain(..) {
                 match piece {
                     crate::history::Chunk::Think(t) => {
+                        if think_started.is_none() {
+                            *think_started = Some(Instant::now());
+                        }
                         if show {
-                            print!("{}", crate::ui::muted(&t));
+                            if !*think_header {
+                                println!("  {}", crate::ui::muted("∴ Thinking"));
+                                print!("  ");
+                                *think_header = true;
+                            }
+                            print!("{}", crate::ui::dim_italic(&t.replace('\n', "\n  ")));
                             *last_was_think = true;
                             *printed_any = true;
                         } else if !*printed_any && !*status_shown {
-                            print!("{}", crate::ui::muted("Thinking…"));
+                            print!("  {}", crate::ui::muted("Thinking…"));
                             *status_shown = true;
                         }
                     }
                     crate::history::Chunk::Text(t) => {
                         if *status_shown {
-                            print!("\r           \r");
+                            let secs = think_started.map_or(0.0, |i| i.elapsed().as_secs_f32());
+                            print!("\r\x1b[2K");
+                            println!(
+                                "  {}",
+                                crate::ui::muted(&format!(
+                                    "∴ Thought for {secs:.1}s (ctrl+o to show)"
+                                ))
+                            );
                             *status_shown = false;
                         }
                         if *last_was_think {
@@ -282,17 +326,34 @@ impl Server {
             {
                 reasoning.push_str(s);
                 pieces.push(crate::history::Chunk::Think(safe(s)));
-                emit(&mut pieces, &mut status_shown, &mut printed_any, &mut last_was_think);
+                emit(
+                    &mut pieces,
+                    &mut status_shown,
+                    &mut printed_any,
+                    &mut last_was_think,
+                    &mut think_header,
+                    &mut think_started,
+                );
             }
             if let Some(s) = d["content"].as_str() {
                 content.push_str(s);
                 display.feed(s, false, &mut pieces);
                 if pieces.is_empty() && !show && display.is_thinking() && !printed_any && !status_shown
                 {
-                    print!("{}", crate::ui::muted("Thinking…"));
+                    if think_started.is_none() {
+                        think_started = Some(Instant::now());
+                    }
+                    print!("  {}", crate::ui::muted("Thinking…"));
                     status_shown = true;
                 }
-                emit(&mut pieces, &mut status_shown, &mut printed_any, &mut last_was_think);
+                emit(
+                    &mut pieces,
+                    &mut status_shown,
+                    &mut printed_any,
+                    &mut last_was_think,
+                    &mut think_header,
+                    &mut think_started,
+                );
             }
             if let Some(parts) = d["tool_calls"].as_array() {
                 for frag in parts {
@@ -316,9 +377,16 @@ impl Server {
             std::io::stdout().flush()?;
         }
         display.feed("", true, &mut pieces);
-        emit(&mut pieces, &mut status_shown, &mut printed_any, &mut last_was_think);
+        emit(
+            &mut pieces,
+            &mut status_shown,
+            &mut printed_any,
+            &mut last_was_think,
+            &mut think_header,
+            &mut think_started,
+        );
         if status_shown {
-            print!("\r           \r");
+            print!("\r\x1b[2K");
         }
         if printed_any {
             println!();

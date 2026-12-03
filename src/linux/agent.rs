@@ -2,31 +2,43 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::IpAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::blocking::{Client, Response};
 use reqwest::{StatusCode, Url, redirect};
 use serde_json::{Value, json};
 
+use crate::models::Effort;
+use crate::terminal::{self, Spinner, accent, bold, dim_italic, muted, red};
 use crate::tools;
 
 pub struct Agent {
     client: Client,
     base: String,
+    api_key: Option<String>,
     model: String,
     context: usize,
     max_tokens: usize,
     max_steps: usize,
-    thinking: bool,
+    effort: Effort,
+    show_thinking: bool,
+    supported_efforts: Vec<String>,
     streaming: bool,
     count_endpoint: bool,
     history: Vec<Value>,
     tools: Value,
     instructions: String,
     accept_edits: bool,
+    bypass_permissions: bool,
     server_pid: Option<u32>,
     pub last_input_tokens: Option<usize>,
+    pub last_output_tokens: Option<usize>,
+    pub last_tok_per_sec: Option<f64>,
+    pub total_prompt_tokens: usize,
+    pub total_completion_tokens: usize,
+    pub total_tool_calls: usize,
+    pub speed_samples: Vec<f64>,
 }
 
 impl Agent {
@@ -52,19 +64,29 @@ impl Agent {
         Ok(Self {
             client,
             base: String::new(),
+            api_key: None,
             model: String::new(),
             context,
             max_tokens,
             max_steps,
-            thinking: false,
+            effort: Effort::Off,
+            show_thinking: false,
+            supported_efforts: Vec::new(),
             streaming: false,
             count_endpoint: true,
             history: vec![json!({"role": "system", "content": system})],
             tools: tools::definitions(),
             instructions: system.to_owned(),
             accept_edits: false,
+            bypass_permissions: false,
             server_pid: None,
             last_input_tokens: None,
+            last_output_tokens: None,
+            last_tok_per_sec: None,
+            total_prompt_tokens: 0,
+            total_completion_tokens: 0,
+            total_tool_calls: 0,
+            speed_samples: Vec::new(),
         })
     }
 
@@ -78,11 +100,17 @@ impl Agent {
         max_steps: usize,
     ) -> Result<Self> {
         let mut agent = Self::disconnected(system, context, max_tokens, max_steps)?;
-        agent.attach(base, model, None)?;
+        agent.attach(base, model, None, None)?;
         Ok(agent)
     }
 
-    pub fn attach(&mut self, base: &str, model: &str, pid: Option<u32>) -> Result<()> {
+    pub fn attach(
+        &mut self,
+        base: &str,
+        model: &str,
+        api_key: Option<&str>,
+        pid: Option<u32>,
+    ) -> Result<()> {
         let url = Url::parse(base).context("invalid local server URL")?;
         let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
         ensure!(
@@ -96,15 +124,29 @@ impl Agent {
         );
         ensure!(!model.trim().is_empty(), "set a model name or use auto");
         self.base = base.trim_end_matches('/').to_string();
+        self.api_key = api_key.map(str::to_owned);
         self.model = model.to_string();
         self.server_pid = pid;
         self.count_endpoint = true;
         Ok(())
     }
 
+    fn authed(&self, req: reqwest::blocking::RequestBuilder) -> reqwest::blocking::RequestBuilder {
+        match &self.api_key {
+            Some(key) if !key.is_empty() => req.bearer_auth(key),
+            _ => req,
+        }
+    }
+
+    pub fn set_instructions(&mut self, system: String) {
+        self.instructions = system;
+        self.history[0]["content"] = json!(self.instructions);
+    }
+
     pub fn set_mode(&mut self, mode: crate::terminal::Mode) {
         let enabled = mode == crate::terminal::Mode::Plan;
         self.accept_edits = mode == crate::terminal::Mode::AcceptEdits;
+        self.bypass_permissions = mode == crate::terminal::Mode::BypassPermissions;
         self.history[0]["content"] = if enabled {
             json!(format!(
                 "{}\nPlan mode. Inspect the workspace and propose a plan. Only the three read tools are available.",
@@ -126,8 +168,17 @@ impl Agent {
                 });
         }
     }
-    pub fn set_thinking(&mut self, enabled: bool) {
-        self.thinking = enabled;
+
+    pub fn set_effort(&mut self, effort: Effort) {
+        self.effort = effort;
+    }
+
+    pub fn set_show_thinking(&mut self, show: bool) {
+        self.show_thinking = show;
+    }
+
+    pub fn set_supported_efforts(&mut self, supported: Vec<String>) {
+        self.supported_efforts = supported;
     }
 
     pub fn set_streaming(&mut self, enabled: bool) {
@@ -138,9 +189,34 @@ impl Agent {
         &self.history
     }
 
+    pub fn effective_max_tokens(&self) -> usize {
+        let cap = self.context / 2;
+        match self.effort {
+            Effort::High => self.max_tokens.max(4096).min(cap),
+            Effort::Medium => self.max_tokens.max(3072).min(cap),
+            Effort::Low => self.max_tokens.max(2048).min(cap),
+            Effort::Off => self.max_tokens,
+        }
+    }
+
+    pub fn estimated_tokens(&self) -> usize {
+        if let Some(n) = self.last_input_tokens {
+            return n;
+        }
+        (self
+            .history
+            .iter()
+            .map(|m| m.to_string().len())
+            .sum::<usize>()
+            + self.tools.to_string().len())
+            / 3
+            + 192
+    }
+
     pub fn reset(&mut self) {
         self.history.truncate(1);
         self.last_input_tokens = None;
+        self.last_output_tokens = None;
     }
 
     pub fn restore(&mut self, messages: Vec<Value>) -> Result<()> {
@@ -201,8 +277,7 @@ impl Agent {
     fn resolve_model(&mut self) -> Result<()> {
         if self.model == "auto" {
             let response = self
-                .client
-                .get(format!("{}/models", self.base))
+                .authed(self.client.get(format!("{}/models", self.base)))
                 .send()
                 .with_context(|| {
                     format!("could not reach the local model server at {}", self.base)
@@ -241,14 +316,16 @@ impl Agent {
         result
     }
 
-    fn run_steps(
-        &mut self,
-        root: &Path,
-        approval: &mut dyn FnMut(&str) -> bool,
-        checkpoint: &mut dyn FnMut(&[Value]) -> Result<()>,
-    ) -> Result<String> {
-        for step in 1..=self.max_steps {
-            eprintln!("  Luma · step {step}/{}", self.max_steps);
+    /// Ask a quick side question without adding it to the main conversation history (Claude Code `/btw`).
+    pub fn btw(&mut self, question: &str) -> Result<String> {
+        ensure!(!question.trim().is_empty(), "Usage: /btw <question>");
+        self.resolve_model()?;
+        let saved_tools = std::mem::replace(&mut self.tools, json!([]));
+        self.history.push(json!({
+            "role": "user",
+            "content": format!("Quick side question (answer concisely without tools): {question}")
+        }));
+        let result = (|| {
             let guard = self
                 .server_pid
                 .map(crate::interrupt::Inference::watch)
@@ -260,12 +337,65 @@ impl Agent {
             );
             drop(guard);
             let body = response?;
-            if let Some(rate) = body
-                .pointer("/timings/predicted_per_second")
-                .and_then(Value::as_f64)
-            {
-                eprintln!("  {:.1} tokens/s", rate);
-            }
+            self.record_metrics(&body);
+            let content = body
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            Ok(content)
+        })();
+        self.history.pop();
+        self.tools = saved_tools;
+        result
+    }
+
+    fn record_metrics(&mut self, body: &Value) {
+        if let Some(rate) = body
+            .pointer("/timings/predicted_per_second")
+            .and_then(Value::as_f64)
+            .filter(|r| *r > 0.0)
+        {
+            self.last_tok_per_sec = Some(rate);
+            self.speed_samples.push(rate);
+        }
+        if let Some(p) = body
+            .pointer("/usage/prompt_tokens")
+            .or_else(|| body.pointer("/timings/prompt_n"))
+            .and_then(Value::as_u64)
+        {
+            self.total_prompt_tokens += p as usize;
+        }
+        if let Some(c) = body
+            .pointer("/usage/completion_tokens")
+            .or_else(|| body.pointer("/timings/predicted_n"))
+            .and_then(Value::as_u64)
+        {
+            self.last_output_tokens = Some(c as usize);
+            self.total_completion_tokens += c as usize;
+        }
+    }
+
+    fn run_steps(
+        &mut self,
+        root: &Path,
+        approval: &mut dyn FnMut(&str) -> bool,
+        checkpoint: &mut dyn FnMut(&[Value]) -> Result<()>,
+    ) -> Result<String> {
+        for _step in 1..=self.max_steps {
+            let guard = self
+                .server_pid
+                .map(crate::interrupt::Inference::watch)
+                .transpose()?;
+            let response = self.completion();
+            ensure!(
+                !guard.as_ref().is_some_and(|g| g.cancelled()),
+                "Generation interrupted"
+            );
+            drop(guard);
+            let body = response?;
+            self.record_metrics(&body);
+
             let choice = body
                 .pointer("/choices/0")
                 .context("server returned no completion choice")?;
@@ -342,22 +472,17 @@ impl Agent {
                         "Tool {name} is unavailable in this permission mode"
                     ))
                 } else {
-                    let args = call.arguments.as_ref().ok();
-                    let field = if name == "search_files" {
-                        "query"
-                    } else {
-                        "path"
-                    };
-                    if let Some(value) = args.and_then(|a| a[field].as_str()) {
-                        let preview: String = value.chars().take(160).collect();
-                        eprintln!("  tool · {name} {preview:?}");
-                    } else {
-                        eprintln!("  tool · {name}");
+                    self.total_tool_calls += 1;
+                    let args_ref = call.arguments.as_ref().ok();
+                    if self.streaming {
+                        print_tool_header(name, args_ref);
                     }
                     call.arguments.and_then(|args| {
-                        if self.accept_edits && name == "write_file" {
+                        if self.bypass_permissions || (self.accept_edits && name == "write_file") {
                             tools::execute(root, name, &args, &mut |review| {
-                                eprintln!("{}", terminal_text(review));
+                                if self.streaming {
+                                    terminal::print_colored_diff(review);
+                                }
                                 true
                             })
                         } else {
@@ -366,16 +491,25 @@ impl Agent {
                     })
                 };
                 let content = match result {
-                    Ok(text) => text,
+                    Ok(text) => {
+                        if self.streaming {
+                            print_tool_result(name, &text, self.show_thinking);
+                        }
+                        text
+                    }
                     Err(error) => {
                         interrupted |= name == "run_command" && error == tools::COMMAND_INTERRUPTED;
-                        eprintln!("  tool returned an error");
+                        if self.streaming {
+                            println!("  {} {}", muted("⎿"), red(&terminal_text(&error)));
+                        }
                         format!("Tool error: {error}")
                     }
                 };
-                self.history
-                    .push(json!({"role": "tool", "tool_call_id": call.wire["id"],
-                    "content": content}));
+                self.history.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call.wire["id"],
+                    "content": content
+                }));
             }
             checkpoint(&self.history).context("could not save completed tool results")?;
             ensure!(!interrupted, "{}", tools::COMMAND_INTERRUPTED);
@@ -420,17 +554,32 @@ impl Agent {
         self.history.pop();
         response
     }
+
     fn completion(&mut self) -> Result<Value> {
+        let thinking = self.effort.thinking_enabled();
+        let max_tokens = self.effective_max_tokens();
+        let mut chat_template_kwargs = json!({ "enable_thinking": thinking });
+        if let Some(level) = self.effort.template_value(&self.supported_efforts) {
+            chat_template_kwargs["reasoning_effort"] = json!(level);
+        }
+
         // Keep the full transcript for resuming. Only the view sent to the model is compacted.
         let mut body = json!({
-            "model": self.model, "messages": self.history, "tools": self.tools,
-            "tool_choice": "auto", "max_tokens": self.max_tokens, "stream": self.streaming,
-            "temperature": if self.thinking {1.0} else {0.7},
-            "top_p": if self.thinking {0.95} else {0.80}, "top_k": 20, "min_p": 0.0,
-            "presence_penalty": if self.thinking {0.0} else {1.5}, "repeat_penalty": 1.0,
-            "cache_prompt": true, "chat_template_kwargs": {
-                "enable_thinking": self.thinking, "reasoning_effort": "medium"
-            }
+            "model": self.model,
+            "messages": self.history,
+            "tools": self.tools,
+            "tool_choice": "auto",
+            "max_tokens": max_tokens,
+            "stream": self.streaming,
+            "stream_options": {"include_usage": true},
+            "temperature": if thinking { 1.0 } else { 0.7 },
+            "top_p": if thinking { 0.95 } else { 0.80 },
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": if thinking { 0.0 } else { 1.5 },
+            "repeat_penalty": 1.0,
+            "cache_prompt": true,
+            "chat_template_kwargs": chat_template_kwargs
         });
         if self.tools.as_array().is_some_and(Vec::is_empty) {
             body.as_object_mut().unwrap().remove("tools");
@@ -441,20 +590,42 @@ impl Agent {
         loop {
             let input_tokens = self.input_tokens(&body, &url)?;
             self.last_input_tokens = Some(input_tokens);
-            if input_tokens <= self.context - self.max_tokens {
+            if input_tokens <= self.context - max_tokens {
+                let spinner = if self.streaming {
+                    Some(Spinner::start(if thinking {
+                        "Thinking…"
+                    } else {
+                        "Working…"
+                    }))
+                } else {
+                    None
+                };
                 let response = self
-                    .client
-                    .post(&url)
+                    .authed(self.client.post(&url))
                     .json(&body)
                     .send()
-                    .with_context(|| format!("local completion request failed at {url}"))?;
+                    .with_context(|| format!("local completion request failed at {url}"));
+                let response = match response {
+                    Ok(r) => r,
+                    Err(e) => {
+                        drop(spinner);
+                        return Err(e);
+                    }
+                };
                 if response.status().is_success() {
                     if self.streaming {
                         let mut terminal = io::stdout().lock();
-                        return stream_completion(response, &mut terminal);
+                        return stream_completion(
+                            response,
+                            &mut terminal,
+                            self.show_thinking,
+                            spinner,
+                        );
                     }
+                    drop(spinner);
                     return read_json(response);
                 }
+                drop(spinner);
                 let status = response.status();
                 let detail = error_detail(response);
                 let lower = detail.to_lowercase();
@@ -472,11 +643,14 @@ impl Agent {
                 bail!(
                     "the current input needs about {input_tokens} tokens; configured context is {} with {} reserved for output. Shorten the prompt or increase the context",
                     self.context,
-                    self.max_tokens
+                    max_tokens
                 );
             }
             if !compacted {
-                eprintln!("  compacting history to fit the context window");
+                eprintln!(
+                    "  {}",
+                    muted("Compacting older history to fit the context window…")
+                );
                 compacted = true;
             }
         }
@@ -485,8 +659,7 @@ impl Agent {
     fn input_tokens(&mut self, body: &Value, url: &str) -> Result<usize> {
         if self.count_endpoint {
             let response = self
-                .client
-                .post(format!("{url}/input_tokens"))
+                .authed(self.client.post(format!("{url}/input_tokens")))
                 .json(body)
                 .send()
                 .with_context(|| {
@@ -508,6 +681,117 @@ impl Agent {
         }
         // Older OpenAI-compatible backends may lack the llama.cpp token-count endpoint.
         Ok((body["messages"].to_string().len() + self.tools.to_string().len()) / 3 + 192)
+    }
+}
+
+fn format_tool_call(name: &str, args: Option<&Value>) -> (&'static str, String) {
+    let display = match name {
+        "read_file" => "Read",
+        "search_files" => "Search",
+        "list_files" => "List",
+        "write_file" => "Write",
+        "edit_file" => "Edit",
+        "run_command" => "Bash",
+        _ => "Tool",
+    };
+    let summary = match (name, args) {
+        ("read_file", Some(a)) => {
+            let path = a["path"].as_str().unwrap_or("");
+            match a["start_line"].as_u64() {
+                Some(line) if line > 1 => format!("{path}:{line}"),
+                _ => path.to_owned(),
+            }
+        }
+        ("search_files", Some(a)) => {
+            let q = a["query"].as_str().unwrap_or("");
+            match a["path"].as_str() {
+                Some(p) if !p.is_empty() && p != "." => format!("{q:?} in {p}"),
+                _ => format!("{q:?}"),
+            }
+        }
+        ("list_files", Some(a)) => a["path"].as_str().unwrap_or(".").to_owned(),
+        ("write_file" | "edit_file", Some(a)) => a["path"].as_str().unwrap_or("").to_owned(),
+        ("run_command", Some(a)) => a["argv"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default(),
+        (_, Some(a)) => a
+            .get("path")
+            .or_else(|| a.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    let clipped: String = terminal_text(&summary).chars().take(120).collect();
+    (display, clipped)
+}
+
+fn print_tool_header(name: &str, args: Option<&Value>) {
+    let (display, detail) = format_tool_call(name, args);
+    if detail.is_empty() {
+        println!("\n{} {}", accent("●"), bold(display));
+    } else {
+        println!("\n{} {}({})", accent("●"), bold(display), detail);
+    }
+}
+
+fn print_tool_result(name: &str, text: &str, verbose: bool) {
+    let clean = terminal_text(text);
+    let lines: Vec<&str> = clean.lines().collect();
+    match name {
+        "read_file" => {
+            println!("  {} {}", muted("⎿"), muted(&format!("Read {} lines", lines.len())));
+        }
+        "list_files" => {
+            println!("  {} {}", muted("⎿"), muted(&format!("{} entries", lines.len())));
+        }
+        "search_files" => {
+            let summary = if clean.trim() == "[no matches]" {
+                "No matches".to_owned()
+            } else {
+                format!("{} matches", lines.len())
+            };
+            println!("  {} {}", muted("⎿"), muted(&summary));
+        }
+        "write_file" | "edit_file" => {
+            if let Ok(v) = serde_json::from_str::<Value>(&clean)
+                && let Some(bytes) = v["bytes"].as_u64()
+            {
+                println!("  {} {}", muted("⎿"), muted(&format!("Saved ({bytes} bytes)")));
+            } else {
+                println!("  {} {}", muted("⎿"), muted("Saved"));
+            }
+        }
+        "run_command" => {
+            let status = lines.first().copied().unwrap_or("done");
+            let body = if lines.len() > 1 { &lines[1..] } else { &[] };
+            println!(
+                "  {} {}",
+                muted("⎿"),
+                muted(&format!("{status} · {} output lines", body.len()))
+            );
+            let preview_limit = if verbose { 12 } else { 4 };
+            for line in body.iter().take(preview_limit) {
+                let short: String = line.chars().take(120).collect();
+                println!("     {}", muted(&short));
+            }
+            if body.len() > preview_limit {
+                println!(
+                    "     {}",
+                    muted(&format!("… (+{} more lines)", body.len() - preview_limit))
+                );
+            }
+        }
+        _ => {
+            let first: String = lines.first().copied().unwrap_or("").chars().take(120).collect();
+            println!("  {} {}", muted("⎿"), muted(&first));
+        }
     }
 }
 
@@ -551,19 +835,199 @@ struct StreamCall {
     arguments: String,
 }
 
-#[derive(Default)]
 struct StreamMessage {
     content: String,
     reasoning: String,
     calls: BTreeMap<u64, StreamCall>,
     finish: Option<String>,
     timings: Value,
+    usage: Value,
+    show_thinking: bool,
+    spinner: Option<Spinner>,
+    thinking_started: Option<Instant>,
+    thinking_header_shown: bool,
+    thinking_closed: bool,
+    answer_started: bool,
     needs_newline: bool,
+    inline_tag_buf: String,
+    in_inline_think: bool,
 }
 
 impl StreamMessage {
+    fn new(show_thinking: bool, spinner: Option<Spinner>) -> Self {
+        Self {
+            content: String::new(),
+            reasoning: String::new(),
+            calls: BTreeMap::new(),
+            finish: None,
+            timings: Value::Null,
+            usage: Value::Null,
+            show_thinking,
+            spinner,
+            thinking_started: None,
+            thinking_header_shown: false,
+            thinking_closed: false,
+            answer_started: false,
+            needs_newline: false,
+            inline_tag_buf: String::new(),
+            in_inline_think: false,
+        }
+    }
+
+    fn stop_spinner(&mut self) {
+        if let Some(sp) = self.spinner.take() {
+            sp.clear();
+        }
+    }
+
+    fn emit_thinking(&mut self, raw: &str, output: &mut impl Write) -> Result<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        if self.thinking_started.is_none() {
+            self.thinking_started = Some(Instant::now());
+        }
+        self.reasoning.push_str(raw);
+
+        if self.show_thinking {
+            self.stop_spinner();
+            let visible = terminal_text(raw);
+            let visible = if !self.thinking_header_shown {
+                visible.trim_start_matches(['\n', '\r'])
+            } else {
+                visible.as_str()
+            };
+            if visible.is_empty() {
+                return Ok(());
+            }
+            if !self.thinking_header_shown {
+                writeln!(output, "\n  {}", muted("∴ Thinking"))?;
+                write!(output, "  ")?;
+                self.thinking_header_shown = true;
+            }
+            let indented = visible.replace('\n', "\n  ");
+            write!(output, "{}", dim_italic(&indented))?;
+            output.flush()?;
+            self.needs_newline = !visible.ends_with('\n');
+        } else {
+            let approx_toks = (self.reasoning.len() / 4).max(1);
+            let label = format!("Thinking… (~{approx_toks} tok)");
+            if let Some(sp) = &self.spinner {
+                sp.set_label(label);
+            } else {
+                self.spinner = Some(Spinner::start(label));
+            }
+        }
+        Ok(())
+    }
+
+    fn close_thinking_if_needed(&mut self, output: &mut impl Write) -> Result<()> {
+        if self.thinking_closed {
+            return Ok(());
+        }
+        self.stop_spinner();
+        if !self.reasoning.is_empty() {
+            if self.show_thinking {
+                if self.thinking_header_shown {
+                    if self.needs_newline {
+                        writeln!(output)?;
+                        self.needs_newline = false;
+                    }
+                    output.flush()?;
+                }
+            } else if terminal::interactive() {
+                let secs = self
+                    .thinking_started
+                    .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                let approx_toks = (self.reasoning.len() / 4).max(1);
+                writeln!(
+                    output,
+                    "  {}",
+                    muted(&format!(
+                        "∴ Thought for {secs:.1}s (~{approx_toks} tok · ctrl+o to show)"
+                    ))
+                )?;
+                output.flush()?;
+            }
+        }
+        self.thinking_closed = true;
+        Ok(())
+    }
+
+    fn emit_answer(&mut self, raw: &str, output: &mut impl Write) -> Result<()> {
+        let visible = terminal_text(raw);
+        let visible = if !self.answer_started && terminal::interactive() {
+            visible.trim_start_matches(['\n', '\r'])
+        } else {
+            visible.as_str()
+        };
+        if visible.is_empty() {
+            return Ok(());
+        }
+        self.close_thinking_if_needed(output)?;
+        if !self.answer_started {
+            if terminal::interactive() {
+                write!(output, "\n{} ", accent("●"))?;
+            }
+            self.answer_started = true;
+        }
+        output.write_all(visible.as_bytes())?;
+        output.flush()?;
+        self.needs_newline = !visible.ends_with('\n');
+        Ok(())
+    }
+
+    fn feed_content(&mut self, chunk: &str, final_flush: bool, output: &mut impl Write) -> Result<()> {
+        self.inline_tag_buf.push_str(chunk);
+        loop {
+            let marker = if self.in_inline_think {
+                "</think>"
+            } else {
+                "<think>"
+            };
+            if let Some(pos) = self.inline_tag_buf.find(marker) {
+                let before = self.inline_tag_buf[..pos].to_owned();
+                self.inline_tag_buf.drain(..pos + marker.len());
+                if self.in_inline_think {
+                    self.emit_thinking(&before, output)?;
+                    self.in_inline_think = false;
+                } else {
+                    self.content.push_str(&before);
+                    self.emit_answer(&before, output)?;
+                    self.in_inline_think = true;
+                }
+                continue;
+            }
+            let held = if final_flush {
+                0
+            } else {
+                (1..marker.len())
+                    .rev()
+                    .find(|&n| {
+                        n <= self.inline_tag_buf.len()
+                            && self.inline_tag_buf.ends_with(&marker[..n])
+                    })
+                    .unwrap_or(0)
+            };
+            let emit_len = self.inline_tag_buf.len() - held;
+            if emit_len > 0 {
+                let piece = self.inline_tag_buf[..emit_len].to_owned();
+                self.inline_tag_buf.drain(..emit_len);
+                if self.in_inline_think {
+                    self.emit_thinking(&piece, output)?;
+                } else {
+                    self.content.push_str(&piece);
+                    self.emit_answer(&piece, output)?;
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+
     fn update(&mut self, chunk: &Value, output: &mut impl Write) -> Result<()> {
         if let Some(error) = chunk.get("error") {
+            self.stop_spinner();
             bail!(
                 "model stream failed: {}",
                 terminal_text(error["message"].as_str().unwrap_or("unknown error"))
@@ -571,6 +1035,9 @@ impl StreamMessage {
         }
         if chunk["timings"].is_object() {
             self.timings = chunk["timings"].clone();
+        }
+        if chunk["usage"].is_object() {
+            self.usage = chunk["usage"].clone();
         }
         // A usage-only event can follow the completion.
         let Some(choice) = chunk.pointer("/choices/0") else {
@@ -581,19 +1048,17 @@ impl StreamMessage {
             "received data after final completion chunk"
         );
         let delta = &choice["delta"];
-        if let Some(text) = delta["content"].as_str() {
-            self.content.push_str(text);
-            let visible = terminal_text(text);
-            if !visible.is_empty() {
-                output.write_all(visible.as_bytes())?;
-                output.flush()?;
-                self.needs_newline = !visible.ends_with('\n');
-            }
+        if let Some(text) = delta["reasoning_content"]
+            .as_str()
+            .or_else(|| delta["reasoning"].as_str())
+        {
+            self.emit_thinking(text, output)?;
         }
-        if let Some(text) = delta["reasoning_content"].as_str() {
-            self.reasoning.push_str(text);
+        if let Some(text) = delta["content"].as_str() {
+            self.feed_content(text, false, output)?;
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
+            self.close_thinking_if_needed(output)?;
             for call in calls {
                 let index = call["index"]
                     .as_u64()
@@ -619,7 +1084,13 @@ impl StreamMessage {
         Ok(())
     }
 
-    fn finish(self) -> Result<Value> {
+    fn finish(mut self, output: &mut impl Write) -> Result<Value> {
+        self.feed_content("", true, output)?;
+        self.close_thinking_if_needed(output)?;
+        if self.needs_newline {
+            writeln!(output)?;
+            output.flush()?;
+        }
         let reason = self
             .finish
             .context("model stream ended without a finish reason")?;
@@ -629,26 +1100,45 @@ impl StreamMessage {
                 calls.len() as u64 == index,
                 "missing streamed tool call fragments"
             );
-            calls.push(json!({"type":"function","id":call.id,
-                "function":{"name":call.name,"arguments":call.arguments}}));
+            calls.push(json!({
+                "type": "function",
+                "id": call.id,
+                "function": {"name": call.name, "arguments": call.arguments}
+            }));
         }
-        Ok(
-            json!({"choices":[{"finish_reason":reason, "message":{"role":"assistant",
-            "content":self.content, "reasoning_content":self.reasoning, "tool_calls":calls}}],
-            "timings":self.timings}),
-        )
+        Ok(json!({
+            "choices": [{
+                "finish_reason": reason,
+                "message": {
+                    "role": "assistant",
+                    "content": self.content,
+                    "reasoning_content": self.reasoning,
+                    "tool_calls": calls
+                }
+            }],
+            "timings": self.timings,
+            "usage": self.usage
+        }))
     }
 }
 
-fn stream_completion(reader: impl Read, output: &mut impl Write) -> Result<Value> {
-    let mut state = StreamMessage::default();
+fn stream_completion(
+    reader: impl Read,
+    output: &mut impl Write,
+    show_thinking: bool,
+    spinner: Option<Spinner>,
+) -> Result<Value> {
+    let mut state = StreamMessage::new(show_thinking, spinner);
     let result = read_events(reader, &mut state, output);
-    if state.needs_newline {
-        writeln!(output)?;
-        output.flush()?;
+    state.stop_spinner();
+    if let Err(err) = result {
+        if state.needs_newline {
+            let _ = writeln!(output);
+            let _ = output.flush();
+        }
+        return Err(err);
     }
-    result?;
-    state.finish()
+    state.finish(output)
 }
 
 fn read_events(
@@ -732,8 +1222,11 @@ fn normalize_calls(calls: &[Value], position: usize) -> Result<Vec<Call>> {
                 .map(Value::to_string)
                 .unwrap_or_else(|_| "{}".into());
             Ok(Call {
-                wire: json!({"type": "function", "id": id, "function": {
-            "name": name, "arguments": wire_args}}),
+                wire: json!({
+                    "type": "function",
+                    "id": id,
+                    "function": {"name": name, "arguments": wire_args}
+                }),
                 arguments,
             })
         })
@@ -899,7 +1392,7 @@ mod tests {
         }
         source.push_str("data: [DONE]\n\n");
         let mut output = Vec::new();
-        let body = stream_completion(source.as_bytes(), &mut output).unwrap();
+        let body = stream_completion(source.as_bytes(), &mut output, false, None).unwrap();
         assert_eq!(output, b"hello\n");
         let message = &body["choices"][0]["message"];
         assert_eq!(message["reasoning_content"], "private");
@@ -915,11 +1408,11 @@ mod tests {
         let event = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{
             "name":"edit_file","arguments":"{}"}}]},"finish_reason":"tool_calls"}]});
         let incomplete = format!("data: {event}\n\n");
-        assert!(stream_completion(incomplete.as_bytes(), &mut Vec::new()).is_err());
+        assert!(stream_completion(incomplete.as_bytes(), &mut Vec::new(), false, None).is_err());
         let unfinished =
             "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n";
         let mut output = Vec::new();
-        assert!(stream_completion(unfinished.as_bytes(), &mut output).is_err());
+        assert!(stream_completion(unfinished.as_bytes(), &mut output, false, None).is_err());
         assert_eq!(output, b"partial\n");
     }
 

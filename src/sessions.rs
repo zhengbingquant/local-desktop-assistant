@@ -88,7 +88,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,workspace_key TEXT NOT NULL,workspace TEXT NOT NULL,saved_ns INTEGER NOT NULL,revision INTEGER NOT NULL,preview TEXT NOT NULL,message_count INTEGER NOT NULL,model TEXT NOT NULL,messages TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS chats_by_time ON chats(saved_ns DESC,id);
             CREATE INDEX IF NOT EXISTS chats_by_workspace ON chats(workspace_key,saved_ns DESC,id);
-            CREATE TABLE IF NOT EXISTS active(workspace_key TEXT PRIMARY KEY,chat_id TEXT);")?;
+            CREATE TABLE IF NOT EXISTS active(workspace_key TEXT PRIMARY KEY,chat_id TEXT);
+            CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
         let mut store = Self { db, dir };
         for e in fs::read_dir(&store.dir)? {
             let p = e?.path();
@@ -336,5 +337,19 @@ impl Store {
         };
         tx.commit()?;
         Ok(n)
+    }
+    pub fn get_pref(&self, k: &str) -> Option<String> {
+        self.db
+            .query_row("SELECT value FROM prefs WHERE key=?", [k], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+    pub fn set_pref(&self, k: &str, v: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO prefs(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![k, v],
+        )?;
+        Ok(())
     }
 }

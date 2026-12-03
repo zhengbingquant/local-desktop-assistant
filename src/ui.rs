@@ -13,24 +13,27 @@ use std::io::{self, IsTerminal, Write};
 use unicode_width::UnicodeWidthChar;
 
 pub const COMMANDS: &[(&str, &str)] = &[
-    ("/mode", "Choose how the agent can act"),
-    ("/plan", "Inspect files and build a plan"),
-    ("/permissions", "Review approval settings"),
+    ("/help", "Browse commands and shortcuts"),
+    ("/effort", "Set thinking effort & quantization with est. tok/s"),
+    ("/think", "Toggle showing thinking process vs Thinking…"),
     ("/model", "Select a local GGUF model"),
-    ("/effort", "Set reasoning effort or token budget"),
-    ("/think", "Show or hide reasoning"),
-    ("/resume", "Reopen a saved conversation"),
-    ("/new", "Start a fresh conversation"),
-    ("/history", "Read the saved transcript"),
+    ("/permissions", "Choose approval mode (ask, accept edits, plan, full)"),
+    ("/mode", "Alias for /permissions"),
+    ("/plan", "Inspect files and build a plan"),
+    ("/clear", "Clear conversation and start fresh"),
     ("/compact", "Summarize older turns"),
     ("/context", "Inspect token usage"),
+    ("/resume", "Reopen a saved conversation"),
+    ("/status", "Show model, effort, quant, and session status"),
+    ("/config", "Configure thinking, effort, model, and mode"),
+    ("/cost", "Show local token usage and throughput"),
+    ("/history", "Read the saved transcript"),
+    ("/new", "Start a fresh conversation"),
     ("/workspace", "Show or change project folder"),
     ("/web", "Toggle public web research"),
     ("/save", "Save this conversation"),
     ("/delete", "Delete saved conversations"),
-    ("/clear", "Start a fresh conversation"),
     ("/cls", "Clear the terminal screen"),
-    ("/help", "Browse commands and shortcuts"),
     ("/exit", "Close Luma"),
 ];
 pub fn interactive() -> bool {
@@ -49,6 +52,9 @@ pub fn accent(s: &str) -> String {
 pub fn muted(s: &str) -> String {
     paint(s, "38;5;245")
 }
+pub fn dim_italic(s: &str) -> String {
+    paint(s, "2;3;38;5;245")
+}
 pub fn welcome(workspace: &std::path::Path, model: &str) {
     print!("{}", crate::welcome::banner(model, width(), interactive()));
     println!("  {}\n", safe(&workspace.display().to_string()));
@@ -58,7 +64,7 @@ pub fn help() {
         println!("  {:14} {}", cmd, desc);
     }
     println!(
-        "\n  Shift+Tab  cycle modes     Tab  complete     Esc  dismiss\n  Alt+Enter  new line        ↑ ↓  navigate     Ctrl+C  interrupt"
+        "\n  Shift+Tab  cycle modes     Ctrl+O  toggle thinking     Ctrl+L  clear screen\n  Alt+Enter  new line        Tab     complete            Esc     dismiss\n  ↑ ↓        navigate        Ctrl+C  interrupt / clear"
     );
 }
 pub fn confirm(prompt: &str) -> Result<bool> {
@@ -229,7 +235,9 @@ pub fn choose(title: &str, options: &[(String, String)], current: usize) -> Resu
 
 pub fn prompt(
     mode: &mut Mode,
+    show_thinking: &mut bool,
     model: &str,
+    effort_badge: &str,
     usage: &str,
     web: bool,
     history: &[String],
@@ -253,19 +261,23 @@ pub fn prompt(
         let w = width();
         let choices: Vec<_> = COMMANDS
             .iter()
-            .filter(|(c, _)| {
-                !dismissed
-                    && input.starts_with('/')
-                    && !input.contains(char::is_whitespace)
-                    && c.starts_with(&input.to_lowercase())
+            .filter(|(c, d)| {
+                if dismissed || !input.starts_with('/') || input.contains(char::is_whitespace) {
+                    return false;
+                }
+                let q = input.to_lowercase();
+                let needle = q.trim_start_matches('/');
+                c.starts_with(&q) || (!needle.is_empty() && d.to_lowercase().contains(needle))
             })
             .collect();
         selected = selected.min(choices.len().saturating_sub(1));
         let status = fit(
             &format!(
-                " {}  ·  {}  ·  {}  ·  web {}",
+                " {}  ·  {}  ·  {}  ·  thinking: {} (ctrl+o)  ·  {}  ·  web {}",
                 mode.label(),
                 safe(model),
+                safe(effort_badge),
+                if *show_thinking { "show" } else { "Thinking…" },
                 usage,
                 if web { "on" } else { "off" }
             ),
@@ -366,8 +378,15 @@ pub fn prompt(
                     *mode = mode.next();
                 }
                 KeyCode::Tab if !choices.is_empty() => {
-                    buf = choices[selected].0.chars().collect();
+                    buf = format!("{} ", choices[selected].0).chars().collect();
                     cursor = buf.len();
+                }
+                KeyCode::Char('o' | 'O') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    *show_thinking = !*show_thinking;
+                }
+                KeyCode::Char('l' | 'L') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    clear()?;
+                    write!(out, "{}\r\n", muted(&"─".repeat(width())))?;
                 }
                 KeyCode::Esc => {
                     dismissed = true;

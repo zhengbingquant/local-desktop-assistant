@@ -1,44 +1,95 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
+    io::Read,
     net::TcpListener,
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::models::ModelInfo;
 use crate::settings::{Settings, data_dir, lock, private_dir};
+use crate::terminal::{Spinner, muted};
 
 pub const API_ALIAS: &str = "luma-local";
 
+fn generate_api_key() -> String {
+    let mut bytes = [0u8; 24];
+    if File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let digest = Sha256::digest(format!("{}-{nanos}", std::process::id()).as_bytes());
+    format!("{digest:x}")
+}
+
 pub struct Backend {
     pub base: String,
+    pub api_key: String,
+    origin: String,
+    pub model_path: PathBuf,
+    pub model_name: String,
+    pub quant_label: String,
+    pub kv_cache: String,
     child: Child,
     _guard: File,
     log_path: PathBuf,
+    started: Instant,
+    ready: Arc<AtomicBool>,
+    stop_probe: Arc<AtomicBool>,
+    probe: Option<JoinHandle<()>>,
 }
 
 impl Backend {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
+
     pub fn alive(&mut self) -> Result<bool> {
         Ok(self.child.try_wait()?.is_none())
     }
 
-    pub fn start(s: &Settings) -> Result<Self> {
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn ready_flag(&self) -> Arc<AtomicBool> {
+        self.ready.clone()
+    }
+
+    pub fn elapsed_secs(&self) -> f32 {
+        self.started.elapsed().as_secs_f32()
+    }
+
+    pub fn matches(&self, model: &ModelInfo, kv_cache: &str) -> bool {
+        self.model_path == model.path && self.kv_cache == kv_cache
+    }
+
+    /// Spawn llama-server immediately and probe `/health` in the background without blocking the UI.
+    pub fn spawn(s: &Settings, model: &ModelInfo, kv_cache: &str) -> Result<Self> {
         ensure!(
             s.server_binary.is_file(),
             "Inference runtime missing at {}",
             s.server_binary.display()
         );
         ensure!(
-            s.model_file.is_file(),
+            model.path.is_file(),
             "Model missing at {}",
-            s.model_file.display()
+            model.path.display()
         );
         let dir = data_dir()?.join("run");
         private_dir(&dir)?;
@@ -48,6 +99,7 @@ impl Backend {
         let socket = TcpListener::bind(("127.0.0.1", 0))?;
         let port = socket.local_addr()?.port();
         let origin = format!("http://127.0.0.1:{port}");
+        let api_key = generate_api_key();
         let log_path = dir.join("server.log");
         let log = OpenOptions::new()
             .create(true)
@@ -55,9 +107,15 @@ impl Backend {
             .truncate(true)
             .mode(0o600)
             .open(&log_path)?;
+
+        let default_canon =
+            fs::canonicalize(&s.model_file).unwrap_or_else(|_| s.model_file.clone());
+        let using_default_model = model.path == default_canon;
+        let ctx = s.context.min(model.context_length as usize);
+
         let mut cmd = Command::new(&s.server_binary);
         cmd.arg("--model")
-            .arg(&s.model_file)
+            .arg(&model.path)
             .args([
                 "--alias",
                 API_ALIAS,
@@ -65,6 +123,8 @@ impl Backend {
                 "127.0.0.1",
                 "--port",
                 &port.to_string(),
+                "--api-key",
+                &api_key,
                 "--parallel",
                 "1",
                 "--jinja",
@@ -74,25 +134,39 @@ impl Backend {
                 "--cache-ram",
                 "512",
                 "--ctx-size",
-                &s.context.to_string(),
+                &ctx.to_string(),
                 "--threads",
                 &s.threads.to_string(),
                 "--threads-batch",
                 &s.batch_threads.to_string(),
-                "--n-gpu-layers",
-                &s.gpu_layers.to_string(),
                 "--batch-size",
                 &s.batch_size.to_string(),
                 "--ubatch-size",
                 &s.micro_batch.to_string(),
                 "--flash-attn",
                 "on",
+                "--cache-type-k",
+                kv_cache,
+                "--cache-type-v",
+                kv_cache,
             ])
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
-        if s.draft_tokens > 0 {
+
+        if s.auto_fit_gpu || !using_default_model {
+            cmd.args([
+                "--fit",
+                "on",
+                "--fit-target",
+                &s.gpu_reserve_mib.to_string(),
+            ]);
+        } else {
+            cmd.args(["--fit", "off", "--n-gpu-layers", &s.gpu_layers.to_string()]);
+        }
+
+        if s.draft_tokens > 0 && model.has_mtp {
             cmd.args([
                 "--spec-type",
                 "draft-mtp",
@@ -117,53 +191,138 @@ impl Backend {
         let child = cmd
             .spawn()
             .with_context(|| format!("Could not launch {}", s.server_binary.display()))?;
-        let mut backend = Self {
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let stop_probe = Arc::new(AtomicBool::new(false));
+        let health_url = format!("{origin}/health");
+        let probe_key = api_key.clone();
+        let ready_bg = ready.clone();
+        let stop_bg = stop_probe.clone();
+        let probe = thread::spawn(move || {
+            let Ok(client) = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(800))
+                .build()
+            else {
+                return;
+            };
+            let start = Instant::now();
+            while !stop_bg.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(240) {
+                if let Ok(resp) = client.get(&health_url).bearer_auth(&probe_key).send()
+                    && resp.status().is_success()
+                {
+                    ready_bg.store(true, Ordering::Release);
+                    break;
+                }
+                for _ in 0..5 {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        Ok(Self {
             base: format!("{origin}/v1"),
+            api_key,
+            origin,
+            model_path: model.path.clone(),
+            model_name: model.name.clone(),
+            quant_label: model.quant.label.clone(),
+            kv_cache: kv_cache.to_owned(),
             child,
             _guard: guard,
             log_path,
-        };
-        eprintln!(
-            "Loading {} …",
-            s.model_file
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-        );
+            started: Instant::now(),
+            ready,
+            stop_probe,
+            probe: Some(probe),
+        })
+    }
+
+    /// Wait until the spawned server passes `/health`, showing a spinner only if it isn't ready yet.
+    pub fn wait_ready(&mut self) -> Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            bail!(
+                "llama-server exited ({status}). See {}",
+                self.log_path.display()
+            );
+        }
+        if self.is_ready() {
+            return Ok(());
+        }
+
+        let spinner = Spinner::start(format!(
+            "Loading {} ({} · {} KV)…",
+            self.model_name, self.quant_label, self.kv_cache
+        ));
         let client = Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(2))
             .build()?;
-        let guard = crate::interrupt::Inference::watch(backend.pid())?;
-        let start = Instant::now();
+        let guard = crate::interrupt::Inference::watch(self.pid())?;
         loop {
-            ensure!(!guard.cancelled(), "Model loading interrupted");
-            if let Some(status) = backend.child.try_wait()? {
+            if guard.cancelled() {
+                spinner.clear();
+                bail!("Model loading interrupted");
+            }
+            if let Some(status) = self.child.try_wait()? {
+                spinner.clear();
                 bail!(
                     "llama-server exited ({status}). See {}",
-                    backend.log_path.display()
+                    self.log_path.display()
                 );
             }
-            if let Ok(response) = client.get(format!("{origin}/health")).send()
-                && response.status().is_success()
-            {
+            if self.is_ready() {
                 break;
             }
-            if start.elapsed() > Duration::from_secs(240) {
+            if let Ok(response) = client
+                .get(format!("{}/health", self.origin))
+                .bearer_auth(&self.api_key)
+                .send()
+                && response.status().is_success()
+            {
+                self.ready.store(true, Ordering::Release);
+                break;
+            }
+            if self.started.elapsed() > Duration::from_secs(240) {
+                spinner.clear();
                 bail!(
                     "Model startup timed out. See {}",
-                    backend.log_path.display()
+                    self.log_path.display()
                 );
             }
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(150));
         }
+        let elapsed = self.started.elapsed().as_secs_f32();
+        spinner.clear();
+        if crate::terminal::interactive() {
+            eprintln!(
+                "  {}",
+                muted(&format!(
+                    "Loaded {} ({} · {} KV) in {elapsed:.1}s",
+                    self.model_name, self.quant_label, self.kv_cache
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    pub fn start(s: &Settings, model: &ModelInfo, kv_cache: &str) -> Result<Self> {
+        let mut backend = Self::spawn(s, model, kv_cache)?;
+        backend.wait_ready()?;
         Ok(backend)
     }
 }
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        self.stop_probe.store(true, Ordering::Relaxed);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(handle) = self.probe.take() {
+            let _ = handle.join();
+        }
     }
 }

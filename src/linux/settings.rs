@@ -56,7 +56,15 @@ pub fn lock(path: &Path) -> Result<File> {
     Ok(f)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+fn default_auto_fit() -> bool {
+    true
+}
+
+fn default_gpu_reserve_mib() -> u16 {
+    400
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub model_file: PathBuf,
@@ -67,11 +75,26 @@ pub struct Settings {
     pub threads: u16,
     pub batch_threads: u16,
     pub gpu_layers: u16,
+    #[serde(default = "default_auto_fit")]
+    pub auto_fit_gpu: bool,
+    #[serde(default = "default_gpu_reserve_mib")]
+    pub gpu_reserve_mib: u16,
     #[serde(default)]
     pub draft_tokens: u16,
     pub batch_size: u16,
     pub micro_batch: u16,
+    #[serde(default)]
     pub thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::models::Effort>,
+    #[serde(default)]
+    pub show_thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_effort_model: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_effort_model: Option<PathBuf>,
     #[serde(default)]
     pub permission_mode: crate::terminal::Mode,
 }
@@ -95,23 +118,70 @@ impl Settings {
         raw.chars().filter(|c| !c.is_control()).take(256).collect()
     }
 
+    pub fn effective_effort(&self) -> crate::models::Effort {
+        self.effort.unwrap_or(if self.thinking {
+            crate::models::Effort::Medium
+        } else {
+            crate::models::Effort::Off
+        })
+    }
+
+    pub fn apply_hardware_tuning(&mut self) {
+        let logical = std::thread::available_parallelism().map_or(8, usize::from);
+        self.threads = ((logical * 2) / 3).clamp(4, 16) as u16;
+        self.batch_threads = logical.clamp(4, 32) as u16;
+        self.batch_size = 512;
+        self.micro_batch = 512;
+        self.auto_fit_gpu = true;
+        self.gpu_reserve_mib = default_gpu_reserve_mib();
+    }
+
     fn defaults() -> Result<Self> {
         let data = data_dir()?;
+        let logical = std::thread::available_parallelism().map_or(8, usize::from);
         Ok(Self {
             model_file: data.join("models/Qwen3.8-27B-Q4_K_M.gguf"),
             server_binary: data.join("runtime/bin/llama-server"),
             context: 16384,
             max_tokens: 1536,
             max_steps: 16,
-            threads: 6,
-            batch_threads: 6,
+            threads: ((logical * 2) / 3).clamp(4, 16) as u16,
+            batch_threads: logical.clamp(4, 32) as u16,
             gpu_layers: 16,
+            auto_fit_gpu: true,
+            gpu_reserve_mib: default_gpu_reserve_mib(),
             draft_tokens: 3,
             batch_size: 512,
-            micro_batch: 128,
-            thinking: false,
+            micro_batch: 512,
+            thinking: true,
+            effort: Some(crate::models::Effort::Low),
+            show_thinking: false,
+            kv_cache_type: None,
+            low_effort_model: None,
+            high_effort_model: None,
             permission_mode: Default::default(),
         })
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        private_dir(path.parent().context("invalid config path")?)?;
+        let _guard = lock(&path.with_extension("lock"))?;
+        let mut to_save = self.clone();
+        if to_save.permission_mode == crate::terminal::Mode::BypassPermissions {
+            to_save.permission_mode = crate::terminal::Mode::Default;
+        }
+        let contents = toml::to_string_pretty(&to_save)?;
+        let tmp = path.with_extension("new");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        fs::rename(tmp, path)?;
+        Ok(())
     }
 
     pub fn load() -> Result<(Self, PathBuf)> {
@@ -147,8 +217,40 @@ impl Settings {
             parsed.micro_batch > 0 && parsed.micro_batch <= parsed.batch_size,
             "micro_batch must be between 1 and batch_size"
         );
+        ensure!(
+            (128..=4096).contains(&parsed.gpu_reserve_mib),
+            "gpu_reserve_mib must be between 128 and 4096"
+        );
+        if let Some(kv) = &parsed.kv_cache_type {
+            ensure!(
+                matches!(
+                    kv.as_str(),
+                    "f32" | "f16" | "bf16" | "f8_e4m3" | "q8_0" | "q4_0" | "q4_1" | "iq4_nl" | "q5_0" | "q5_1"
+                ),
+                "Unsupported kv_cache_type {kv:?}"
+            );
+        }
+        ensure!(
+            parsed.permission_mode != crate::terminal::Mode::BypassPermissions,
+            "bypassPermissions cannot be saved in settings.toml; pass --dangerously-skip-permissions per run"
+        );
         Ok((parsed, path))
     }
+}
+
+pub fn memory_files(root: &Path) -> Vec<(String, PathBuf, usize)> {
+    let mut found = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let path = root.join(name);
+        if path.is_file()
+            && let Ok(canon) = path.canonicalize()
+            && canon.starts_with(root)
+            && let Ok(meta) = fs::metadata(&canon)
+        {
+            found.push((name.to_owned(), canon, meta.len() as usize));
+        }
+    }
+    found
 }
 
 pub fn system_prompt(root: &Path, model_name: &str, model_file: &Path) -> Result<String> {

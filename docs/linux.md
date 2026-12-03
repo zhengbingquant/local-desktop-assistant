@@ -2,7 +2,7 @@
 
 ![Cyan LOCALAI wordmark above the active model in Luma](welcome.png)
 
-A local Rust terminal coding agent for Qwen3.8-27B. Run it from the project you want it to work on. It opens immediately and loads its private loopback llama.cpp server on the first model request. The server stays warm between turns. Exiting releases the model memory.
+A local Rust terminal coding agent for Qwen3.8-27B. Run it from the project you want it to work on. It opens the prompt immediately and starts preloading its private loopback llama.cpp server in the background so the model is ready (or nearly ready) by the time you send your first message. The server stays warm between turns, remembers your `/effort` and `/think` choices across sessions, and releases GPU memory when you exit.
 
 ```bash
 luma
@@ -16,24 +16,32 @@ Try “Find the function that parses the config, explain its fallback behavior, 
 | `luma --resume` | Continue the latest saved conversation for this project. |
 | `luma --resume SESSION_ID` | Continue a particular conversation. |
 | `luma --read-only -p 'How do I run the tests?'` | Ask one question and exit. |
-| `luma --think` | Enable Qwen's medium reasoning effort for harder tasks. |
-| `luma doctor` | Inspect the installation, GPU detection, model path and inference settings. |
+| `luma --dangerously-skip-permissions` | Skip tool approval prompts for this session only (never saved as default; press `Shift+Tab` to return to `ask`). |
+| `luma --think` | Enable high reasoning effort for harder tasks. |
+| `luma --effort low\|high` | Start with a specific effort & quantization profile (`off`, `low`, `medium`, `high`). |
+| `luma --show-thinking` | Stream the model's live thinking process instead of compact `Thinking…`. |
+| `luma doctor` | Inspect the installation, GPU detection, installed GGUFs with estimated tok/s, and inference settings. |
 
 ### Interactive controls
 
-Reference a workspace file with `@src/main.rs` or `@"notes with spaces.txt"`. Type `!command` to run a shell command after confirmation and add its output to the conversation. Type a task or start with `luma "explain this project"`. Use Tab to complete slash commands or workspace paths after `@`, Alt+Enter to insert a line, and Ctrl+C to cancel model loading or generation. The next request can restart inference. The welcome screen adapts to small terminals and `NO_COLOR`.
+Type `/` at the prompt to open the live filterable Claude Code-style command palette, navigate with **↑ / ↓**, press **Tab** to complete with arguments, **Enter** to run, or **Esc** to close. Type `@` to open the live workspace file picker (or reference `@src/main.rs` / `@"notes with spaces.txt"`). Type `!command` to run a shell command after confirmation and record its output. Press `?` on an empty prompt for shortcuts, **Ctrl+O** to toggle live thinking display vs. compact `Thinking…`, **Shift+Tab** to cycle modes, **Esc Esc** on an empty prompt to open `/rewind`, **Ctrl+L** to clear the screen without clearing chat, **Ctrl+R** to reverse-search prompt history, **Alt+Enter** / **Ctrl+J** to insert a newline, and **Ctrl+C** to interrupt inference or clear a draft (twice to exit). The welcome screen and status bar adapt to small terminals and `NO_COLOR`.
 
 | Control | Behavior |
 | --- | --- |
-| Shift+Tab or `/permissions MODE` | Cycle or select `default`, `acceptEdits`, or `plan`. The input draft survives a mode change. |
-| `/plan` | Expose only project inspection tools. Starting with `--read-only` locks that mode. |
-| `/diff` | Review the edits in this conversation, including new files. Use `/diff git` for tracked changes against HEAD. |
-| `/rewind`, `/rewind N` | List turns or review a restore to before turn N. Append `files`, `chat`, or `both` to select what to restore. File changes made through shell commands are outside file rewind. |
-| `/resume`, `/resume ID`, `/resume N` | List conversations in this workspace or switch to one. `luma -c` continues the latest saved session. |
-| `/compact [focus]` | Ask Qwen for a continuation summary. Start a new conversation with it and keep the original session. |
-| `/model` | Show the model name from the selected GGUF and its weights path without starting inference. Luma includes the same identity in the model’s system prompt. |
-| `/history`, `/context`, `/status` | Read the transcript, last measured input size, or active settings. |
-| `/clear`, `/think`, `/quit` | Start a fresh conversation, toggle reasoning, or exit. |
+| `Shift+Tab` or `/permissions [MODE]` (`/mode`) | Cycle `default` (`ask`), `acceptEdits`, or `plan` while preserving your draft (`Shift+Tab` never enters `bypassPermissions`; it exits back to `ask`). `/permissions bypassPermissions` requires confirmation and is never saved to `settings.toml`. |
+| `/effort [off\|low\|medium\|high]` | Pick thinking effort and quantization tier with estimated tokens/sec. `low` uses brief thinking, `q4_0` KV cache, and prefers lower-bit GGUFs (e.g. `Q4_K_M`). `high` uses deep thinking, `q8_0` KV cache, and auto-selects `Q8_0`/`Q6_K` GGUFs of the same model family when installed. |
+| `/think [on\|off]` (`/verbose`, `Ctrl+O`) | Toggle showing the live dimmed thinking process vs. a compact `Thinking…` spinner and collapsed `∴ Thought for Xs` summary. |
+| `/model [NAME\|PATH]` | Pick from installed local GGUF weights with quantization tags, sizes, and estimated tokens/sec. |
+| `/plan [task]` | Switch to read-only inspection tools (optionally running a task immediately). Starting with `--read-only` locks plan mode. |
+| `/diff [git]` | Review colored session edits, including new files. Use `/diff git` for tracked changes against HEAD. |
+| `/rewind` (`/checkpoint`, `/undo`, `Esc Esc`) | Interactively pick a turn and restore `files`, `chat`, or `both`. Shell-command edits stay outside file rewind. |
+| `/resume [ID\|N]` (`/continue`) | Search and pick a saved conversation in this workspace. `luma -c` continues the latest session. |
+| `/compact [focus]` | Summarize the conversation into a concise continuation while keeping the original session. |
+| `/btw <question>` | Ask a quick side question without adding it to the main conversation history. |
+| `/context` | Show a visual context-window progress bar and token breakdown. |
+| `/status`, `/cost` (`/stats`), `/memory`, `/init` | Inspect active model/quant/speed/server state, local token stats, loaded `AGENTS.md`/`CLAUDE.md`, or propose an `AGENTS.md`. |
+| `/config` (`/settings`) | Interactively change thinking display, effort, model, or mode, or save defaults to `settings.toml`. |
+| `/clear` (`/reset`, `/new`), `/history`, `/cls`, `/exit` | Start fresh, print the formatted transcript, clear the screen (`Ctrl+L`), or quit. |
 
 Run `luma -p "question"` for a one-shot answer. Pipe text alongside a prompt with `cat build.log | luma -p "explain the failure"`. Piped input runs in plan mode. An interactive one-shot can request approvals.
 
@@ -43,7 +51,7 @@ File rewind works across restarts for edits recorded by this version. It reconst
 
 The model can list directories, search literal text, read lines, create files, replace a unique passage in a file, and run a command with an argument array. Default mode shows the exact edit or command for approval. On Linux, accept-edits mode creates new files after displaying the contents. Overwriting an existing file and running a command each require confirmation. Press Enter to decline. Built-in file tools resolve paths within the selected workspace. Approved commands start in that workspace and run with your normal OS permissions. They have a 60-second default timeout and a 300-second maximum.
 
-Use `/config` to inspect the effective settings. Edit `~/.config/luma/settings.toml` to change the default `permission_mode` (`default`, `acceptEdits`, or `plan`), the context window, maximum output, step limit, thinking mode, CPU threads, GPU layers, batch sizes, model path or server binary. Restart luma to apply saved settings. Project-root `AGENTS.md` and `CLAUDE.md` supply project instructions, in that order. Luma reads up to 6 KiB per file.
+Use `/config` to inspect, interactively adjust, auto-tune CPU/GPU threads, or save effective settings. Edit `~/.config/luma/settings.toml` to change defaults including `permission_mode` (`default`, `acceptEdits`, or `plan`), `effort` (`off`, `low`, `medium`, `high`), `show_thinking`, `auto_fit_gpu` (defaults to `true` using `--fit on --fit-target 400` to fill available VRAM automatically for the active KV cache), `gpu_reserve_mib`, optional `kv_cache_type`, optional `low_effort_model` / `high_effort_model`, context window, maximum output, step limit, CPU threads, GPU layers (when `auto_fit_gpu = false`), batch sizes, model path or server binary. Project-root `AGENTS.md` and `CLAUDE.md` supply project instructions, in that order. Luma reads up to 6 KiB per file.
 
 Transcripts are stored under `~/.local/share/luma/sessions/` and checkpointed after complete tool batches and turns. To fit long conversations, luma first removes older turns from the inference request, then shortens large tool payloads if needed. The full transcript stays on disk. The latest backend log is at `~/.local/share/luma/run/server.log`. One model process can use an installation at a time.
 
@@ -71,7 +79,9 @@ On this x86-64 Linux machine, the setup uses an NVIDIA driver, Rust, Python 3, u
 cd local-desktop-assistant  # the cloned repository
 python3 scripts/download.py
 bash scripts/runtime.sh install
-bash scripts/runtime.sh convert
+bash scripts/runtime.sh convert         # builds Q4_K_M (fast / low-effort quant)
+# Optional: build Q8_0 weights locally for /effort high (~28 GiB, slower decode):
+# bash scripts/runtime.sh convert Q8_0
 . "$HOME/.cargo/env"
 cargo install --locked --path . --root "$HOME/.local"
 luma doctor

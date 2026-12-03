@@ -60,7 +60,7 @@ Type `/` at the prompt to open the command palette. Keep typing to narrow the li
 | **Plan** (`/plan`) | Allowed | Blocked | Blocked |
 | **Full access** (`/mode full`) | Allowed | Apply the displayed diff | Run the displayed command |
 
-Full access is an explicit menu or command choice. File tools stay inside the workspace in every mode. PowerShell runs with the permissions and network access of your Windows account. Switching project folders restores Ask mode.
+Full access is an explicit menu or command choice (or `--dangerously-skip-permissions` for a single session). File tools stay inside the workspace in every mode. PowerShell runs with the permissions and network access of your Windows account. Switching project folders restores Ask mode.
 
 ### Resume a conversation
 
@@ -75,18 +75,19 @@ Launch Luma in the same folder to reopen its active chat. For a different conver
 
 | Command | Action |
 | --- | --- |
-| `/mode`, `/permissions` | Choose a permission mode |
+| `/permissions`, `/mode` | Choose a permission mode |
 | `/plan` | Switch to read-only planning |
 | `/model`, `/model 7b` | Pick or switch local weights |
-| `/effort`, `/effort budget 512` | Set reasoning depth or thinking-token budget |
-| `/think` | Show or hide streamed reasoning |
+| `/effort`, `/effort low\|high` | Set reasoning depth & quantization with estimated tok/s (or `/effort budget 512`) |
+| `/think`, `/verbose` (`Ctrl+O`) | Toggle showing live thinking process vs. compact `Thinking…` |
+| `/status`, `/config`, `/cost` | Inspect active model/quant/speed, adjust settings, or view local session stats |
 | `/web auto`, `/web off` | Enable or disable DuckDuckGo queries and public HTTPS page fetches |
 | `/workspace [path]` | Show or change project folder |
 | `/context`, `/compact` | Inspect token usage or summarize older turns |
 | `/history`, `/history all` | Show recent messages or the full saved history |
-| `/save`, `/resume`, `/new` | Save, select, or start a conversation |
+| `/save`, `/resume`, `/clear` (`/new`, `/reset`) | Save, select, or start a conversation |
 | `/delete`, `/delete all` | Confirm deletion of this workspace’s chats or all saved chats |
-| `/cls`, `/help`, `/exit` | Clear the screen, list commands, or quit |
+| `/cls` (`Ctrl+L`), `/help`, `/exit` | Clear the screen, list commands, or quit |
 
 ## Models and performance
 

@@ -1,6 +1,7 @@
 mod agent;
 mod backend;
 mod interrupt;
+mod models;
 mod references;
 mod rewind;
 mod session;
@@ -9,28 +10,31 @@ mod terminal;
 mod tools;
 
 use agent::Agent;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use backend::Backend;
-use clap::{Parser, Subcommand, ValueEnum};
-use rustyline::error::ReadlineError;
+use clap::{Parser, Subcommand};
+use models::{Effort, HardwareProfile, ModelInfo};
 use serde_json::json;
 use session::Session;
 use settings::{Settings, data_dir, system_prompt};
-use std::sync::{Arc, Mutex};
 use std::{
-    io::{self, IsTerminal, Read, Write},
+    fs,
+    io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
 };
-use terminal::Mode;
+use terminal::{
+    Approval, Mode, PickerOption, PromptAction, PromptState, accent, bold, muted, printable, red,
+    yellow,
+};
 
 #[derive(Parser)]
-#[command(version, about = "Run Qwen locally as a terminal coding assistant")]
+#[command(version, about = "Local-first terminal coding assistant")]
 struct Cli {
     /// Workspace for this conversation
     #[arg(short = 'C', long, default_value = ".")]
     project: PathBuf,
     /// Run one task, print the answer and exit
-    #[arg(short = 'p', long, alias="print", num_args=0..=1, default_missing_value="")]
+    #[arg(short = 'p', long, alias = "print", num_args = 0..=1, default_missing_value = "")]
     prompt: Option<String>,
     /// Start the conversation with this task
     #[arg(value_name = "TASK", conflicts_with = "prompt")]
@@ -42,14 +46,26 @@ struct Cli {
     #[arg(long, value_enum)]
     permission_mode: Option<Mode>,
     /// Resume the most recent session in this workspace, or pass an ID
-    #[arg(short='r',long, num_args=0..=1, default_missing_value="latest")]
+    #[arg(short = 'r', long, num_args = 0..=1, default_missing_value = "latest")]
     resume: Option<String>,
     /// Automatically decline command execution and file changes
     #[arg(long)]
     read_only: bool,
-    /// Enable Qwen's thinking mode for this invocation
+    /// Bypass all tool approval prompts (auto-approve file edits and commands for this session only)
+    #[arg(long, conflicts_with = "read_only")]
+    dangerously_skip_permissions: bool,
+    /// Enable reasoning mode for this invocation
     #[arg(long)]
     think: bool,
+    /// Set thinking effort level (off, low, medium, high)
+    #[arg(long, value_enum)]
+    effort: Option<Effort>,
+    /// Show the model's live thinking process instead of compact "Thinking…"
+    #[arg(long)]
+    show_thinking: bool,
+    /// Select a local GGUF model by filename fragment or path
+    #[arg(short = 'm', long)]
+    model: Option<String>,
     #[command(subcommand)]
     command: Option<Action>,
 }
@@ -60,27 +76,16 @@ enum Action {
     Doctor,
 }
 
-fn printable(s: &str) -> String {
-    s.chars()
-        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
-        .collect()
-}
-
-fn approve(message: &str, enabled: bool) -> bool {
-    if !enabled {
-        eprintln!("  Action declined (read-only mode).");
-        return false;
+fn split_approval_preview(raw: &str) -> (&str, &str) {
+    match raw.split_once('\n') {
+        Some((head, body)) => (head, body),
+        None => (raw, ""),
     }
-    eprintln!("\n{}", printable(message));
-    eprint!("Allow this action? [y/N] ");
-    if io::stderr().flush().is_err() {
-        return false;
-    }
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
 }
 
 fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
+    let hw = HardwareProfile::detect();
+    let discovered = models::discover(s);
     println!(
         "Settings   {}\nData       {}",
         cfg.display(),
@@ -89,14 +94,42 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
     println!("Model      {}", s.model_name());
     let mut ready = true;
     for (label, path) in [("Runtime", &s.server_binary), ("Weights", &s.model_file)] {
-        match std::fs::metadata(path) {
+        match fs::metadata(path) {
             Ok(meta) if meta.is_file() && meta.len() > 0 => {
-                println!("{label:<10} {} ({} bytes)", path.display(), meta.len())
+                let len = meta.len();
+                let size = if len >= 1 << 30 {
+                    format!("{:.2} GiB", len as f64 / (1u64 << 30) as f64)
+                } else if len >= 1 << 20 {
+                    format!("{:.1} MiB", len as f64 / (1u64 << 20) as f64)
+                } else {
+                    format!("{:.1} KiB", len as f64 / 1024.0)
+                };
+                println!("{label:<10} {} ({size})", path.display())
             }
             _ => {
                 println!("{label:<10} {} (missing)", path.display());
                 ready = false;
             }
+        }
+    }
+    println!(
+        "Hardware   {:.1} GiB RAM · {:.1} GiB VRAM",
+        hw.ram_mib as f64 / 1024.0,
+        hw.vram_mib as f64 / 1024.0
+    );
+    if !discovered.is_empty() {
+        println!("Installed GGUFs ({}):", discovered.len());
+        for m in &discovered {
+            let est_low = hw.estimate_tok_s(m, s, "q4_0");
+            let est_high = hw.estimate_tok_s(m, s, "q8_0");
+            println!(
+                "  {:<34} {:<8} {:>5.1} GiB  ~{:.1} tok/s (q4 KV) / ~{:.1} tok/s (q8 KV)",
+                m.file_name,
+                m.quant.label,
+                m.size_gib(),
+                est_low,
+                est_high
+            );
         }
     }
     if s.server_binary.is_file() {
@@ -119,16 +152,20 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         }
     }
     let marker = data_dir()?.join("source/Qwen3.8-27B/.verified");
-    if let Ok(rev) = std::fs::read_to_string(marker) {
+    if let Ok(rev) = fs::read_to_string(marker) {
         println!(
             "Installed source snapshot   Qwen/Qwen3.8-27B @ {}",
             rev.trim()
         );
     }
+    let gpu_desc = if s.auto_fit_gpu {
+        format!("auto-fit GPU ({} MiB reserve)", s.gpu_reserve_mib)
+    } else {
+        format!("{} GPU layers", s.gpu_layers)
+    };
     println!(
-        "Inference  {} context · {} GPU layers · {} decode / {} batch threads · batch {} / {} · {} MTP draft tokens\nAgent      {} output tokens · {} steps · thinking {}",
+        "Inference  {} context · {gpu_desc} · {} decode / {} batch threads · batch {} / {} · {} MTP draft tokens\nAgent      {} output tokens · {} steps · effort {} · show_thinking {}",
         s.context,
-        s.gpu_layers,
         s.threads,
         s.batch_threads,
         s.batch_size,
@@ -136,7 +173,8 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         s.draft_tokens,
         s.max_tokens,
         s.max_steps,
-        s.thinking
+        s.effective_effort().label(),
+        s.show_thinking
     );
     ensure!(
         ready,
@@ -149,62 +187,314 @@ struct Chat {
     root: PathBuf,
     config_path: PathBuf,
     settings: Settings,
-    model_name: String,
+    hw: HardwareProfile,
+    model: ModelInfo,
     agent: Agent,
     backend: Option<Backend>,
     session: Session,
-    thinking: bool,
-    mode: Arc<Mutex<Mode>>,
+    effort: Effort,
+    show_thinking: bool,
+    mode: Mode,
     locked: bool,
+    notice: Option<String>,
 }
 
 impl Chat {
-    fn mode(&self) -> Mode {
-        *self.mode.lock().unwrap()
+    fn active_kv_cache(&self) -> String {
+        self.settings
+            .kv_cache_type
+            .clone()
+            .unwrap_or_else(|| self.effort.kv_cache_type().to_owned())
     }
+
+    fn estimated_tok_s(&self) -> f64 {
+        self.hw
+            .estimate_tok_s(&self.model, &self.settings, &self.active_kv_cache())
+    }
+
+    fn context_pct(&self) -> usize {
+        let used = self.agent.estimated_tokens();
+        ((used as f64 / self.settings.context.max(1) as f64) * 100.0).round() as usize
+    }
+
+    fn prompt_state(&self) -> PromptState {
+        let speed_part = match self.agent.last_tok_per_sec {
+            Some(real) => format!("{real:.1} tok/s"),
+            None => format!("~{:.1} tok/s", self.estimated_tok_s()),
+        };
+        PromptState {
+            mode: self.mode,
+            locked: self.locked,
+            model_badge: format!("{} ({})", self.model.name, self.model.quant.label),
+            effort_badge: format!("effort: {} ({speed_part})", self.effort.label()),
+            show_thinking: self.show_thinking,
+            context_badge: format!("{}% ctx", self.context_pct()),
+            server_ready: self.backend.as_ref().map(Backend::ready_flag),
+            notice: self.notice.clone(),
+        }
+    }
+
+    fn persist_preferences(&mut self) {
+        self.settings.effort = Some(self.effort);
+        self.settings.thinking = self.effort.thinking_enabled();
+        self.settings.show_thinking = self.show_thinking;
+        if let Err(e) = self.settings.save(&self.config_path) {
+            eprintln!(
+                "  {} {}",
+                yellow("!"),
+                muted(&format!("Could not save preferences: {e}"))
+            );
+        }
+    }
+
+    fn preload(&mut self) {
+        let kv = self.active_kv_cache();
+        if let Some(server) = self.backend.as_mut()
+            && server.alive().unwrap_or(false)
+            && server.matches(&self.model, &kv)
+        {
+            return;
+        }
+        self.backend.take();
+        match Backend::spawn(&self.settings, &self.model, &kv) {
+            Ok(server) => {
+                let _ = self.agent.attach(
+                    &server.base,
+                    backend::API_ALIAS,
+                    Some(&server.api_key),
+                    Some(server.pid()),
+                );
+                self.backend = Some(server);
+            }
+            Err(e) => {
+                self.notice = Some(format!("Preload skipped: {e}"));
+            }
+        }
+    }
+
     fn connect(&mut self) -> Result<()> {
+        let kv = self.active_kv_cache();
         if let Some(server) = self.backend.as_mut()
             && server.alive()?
+            && server.matches(&self.model, &kv)
         {
+            server.wait_ready()?;
+            self.agent.attach(
+                &server.base,
+                backend::API_ALIAS,
+                Some(&server.api_key),
+                Some(server.pid()),
+            )?;
             return Ok(());
         }
         self.backend.take();
-        let server = Backend::start(&self.settings)?;
-        self.agent
-            .attach(&server.base, backend::API_ALIAS, Some(server.pid()))?;
+        let server = Backend::start(&self.settings, &self.model, &kv)?;
+        self.agent.attach(
+            &server.base,
+            backend::API_ALIAS,
+            Some(&server.api_key),
+            Some(server.pid()),
+        )?;
         self.backend = Some(server);
         Ok(())
     }
-    fn turn(&mut self, prompt: &str, stream: bool) -> Result<()> {
-        self.connect()?;
-        let mode = self.mode();
-        self.agent.set_mode(mode);
-        self.agent.set_thinking(self.thinking);
-        self.agent.set_streaming(stream);
-        let result = self.agent.turn(
-            &self.root,
-            prompt,
-            &mut |preview| approve(preview, mode != Mode::Plan),
-            &mut |messages| self.session.save(messages),
-        );
-        self.session.save(self.agent.messages())?;
-        let answer = result?;
-        if !stream {
-            println!("{}", printable(&answer));
+
+    fn switch_model(&mut self, next: ModelInfo) -> Result<bool> {
+        let changed = self.model.path != next.path;
+        self.model = next;
+        let prompt = system_prompt(&self.root, &self.model.name, &self.model.path)?;
+        self.agent.set_instructions(prompt);
+        self.agent
+            .set_supported_efforts(self.model.supported_efforts.clone());
+        let kv = self.active_kv_cache();
+        if self
+            .backend
+            .as_ref()
+            .is_some_and(|b| !b.matches(&self.model, &kv))
+        {
+            self.backend.take();
+        }
+        Ok(changed)
+    }
+
+    fn apply_effort(&mut self, next: Effort) -> Result<()> {
+        let discovered = models::discover(&self.settings);
+        let prev_model = self.model.path.clone();
+        let prev_kv = self.active_kv_cache();
+
+        if let Some(target) = models::model_for_effort(next, &self.model, &discovered, &self.settings)
+        {
+            self.switch_model(target.clone())?;
+        }
+        self.effort = next;
+        self.persist_preferences();
+        let new_kv = self.active_kv_cache();
+        let needs_reload = self.backend.is_some()
+            && (self.model.path != prev_model || new_kv != prev_kv);
+        if needs_reload {
+            self.backend.take();
+            if terminal::interactive() {
+                self.preload();
+            }
+        }
+
+        let est = self.estimated_tok_s();
+        let detail = match next {
+            Effort::Off => format!(
+                "direct answers · {} weights · {} KV · ~{:.1} tok/s est. (saved)",
+                self.model.quant.label, new_kv, est
+            ),
+            Effort::Low => format!(
+                "brief thinking · low quant ({} weights · {} KV) · ~{:.1} tok/s est. (saved)",
+                self.model.quant.label, new_kv, est
+            ),
+            Effort::Medium => format!(
+                "balanced thinking · {} weights · {} KV · ~{:.1} tok/s est. (saved)",
+                self.model.quant.label, new_kv, est
+            ),
+            Effort::High => format!(
+                "deep thinking · {} weights · {} KV · ~{:.1} tok/s est. (saved)",
+                self.model.quant.label, new_kv, est
+            ),
+        };
+        println!("{} {}  {}", accent("●"), bold(&format!("Effort: {}", next.label())), muted(&detail));
+
+        if next.thinking_enabled() && !self.model.supports_thinking {
+            println!(
+                "  {} {}",
+                muted("⎿"),
+                muted("Note: this GGUF does not advertise <think> tags in its chat template.")
+            );
+        }
+        if next == Effort::High && self.model.quant.tier != models::QuantTier::High {
+            let q8_est = self
+                .hw
+                .estimate_quant_tok_s(&self.model, 8.5, &self.settings, "q8_0");
+            println!(
+                "  {} {}",
+                muted("⎿"),
+                muted(&format!(
+                    "No Q8_0 GGUF installed yet (using {} KV on {}). Build Q8_0 (~{:.1} tok/s est.) with: bash scripts/runtime.sh convert Q8_0",
+                    new_kv, self.model.quant.label, q8_est
+                ))
+            );
+        } else if needs_reload {
+            println!(
+                "  {} {}",
+                muted("⎿"),
+                muted("Preloading updated quantization in the background…")
+            );
         }
         Ok(())
     }
+
+    fn toggle_thinking_display(&mut self, explicit: Option<bool>) {
+        let next = explicit.unwrap_or(!self.show_thinking);
+        self.show_thinking = next;
+        let mut auto_enabled = false;
+        if next && self.effort == Effort::Off {
+            self.effort = Effort::Low;
+            auto_enabled = true;
+        }
+        self.persist_preferences();
+        if next {
+            let extra = if auto_enabled {
+                " · enabled effort: low so reasoning is generated"
+            } else {
+                ""
+            };
+            println!(
+                "{} {} {}",
+                accent("●"),
+                bold("Thinking display: show"),
+                muted(&format!("(streaming thinking process{extra})"))
+            );
+            self.notice = Some("Thinking process: shown (Ctrl+O to hide)".to_owned());
+        } else {
+            println!(
+                "{} {} {}",
+                accent("●"),
+                bold("Thinking display: hidden"),
+                muted("(compact \"Thinking…\" indicator · Ctrl+O to show)")
+            );
+            self.notice = Some("Thinking process: compact \"Thinking…\" (Ctrl+O to show)".to_owned());
+        }
+    }
+
+    fn turn(&mut self, prompt: &str, stream: bool) -> Result<()> {
+        self.connect()?;
+        let mut mode = self.mode;
+        let locked = self.locked;
+        self.agent.set_mode(mode);
+        self.agent.set_effort(self.effort);
+        self.agent.set_show_thinking(self.show_thinking);
+        self.agent
+            .set_supported_efforts(self.model.supported_efforts.clone());
+        self.agent.set_streaming(stream);
+
+        let result = self.agent.turn(
+            &self.root,
+            prompt,
+            &mut |preview| {
+                let (head, body) = split_approval_preview(preview);
+                let offer_accept = !locked && mode == Mode::Default && head.starts_with("Create ");
+                match terminal::approve_action(head, body, mode != Mode::Plan, offer_accept) {
+                    Approval::AllowOnce => true,
+                    Approval::AcceptEdits => {
+                        mode = Mode::AcceptEdits;
+                        true
+                    }
+                    Approval::Decline => false,
+                }
+            },
+            &mut |messages| self.session.save(messages),
+        );
+        self.mode = mode;
+        self.session.save(self.agent.messages())?;
+        let answer = result?;
+
+        let kv = self.active_kv_cache();
+        if let Some(rate) = self.agent.last_tok_per_sec {
+            self.hw.calibrate(&self.model, &self.settings, &kv, rate);
+        }
+
+        if !stream {
+            println!("{}", printable(&answer));
+        } else if terminal::interactive() {
+            let speed = self
+                .agent
+                .last_tok_per_sec
+                .map(|r| format!("{r:.1} tok/s"))
+                .unwrap_or_else(|| format!("~{:.1} tok/s est.", self.estimated_tok_s()));
+            let ctx_used = self.agent.estimated_tokens();
+            let pct = self.context_pct();
+            println!(
+                "  {}",
+                muted(&format!(
+                    "{speed} · {ctx_used} / {} ctx ({pct}%) · {} · effort: {}",
+                    self.settings.context,
+                    self.model.quant.label,
+                    self.effort.label()
+                ))
+            );
+        }
+        Ok(())
+    }
+
     fn shell(&mut self, command: &str) -> Result<()> {
         ensure!(
-            self.mode() != Mode::Plan,
+            self.mode != Mode::Plan,
             "Shell commands are unavailable in plan mode"
         );
         ensure!(!command.trim().is_empty(), "Type a shell command after !");
         let result = tools::execute(
             &self.root,
             "run_command",
-            &json!({"argv":["/bin/sh","-c",command]}),
-            &mut |msg| approve(msg, true),
+            &json!({"argv": ["/bin/sh", "-c", command]}),
+            &mut |msg| {
+                let (head, body) = split_approval_preview(msg);
+                terminal::approve_action(head, body, true, false) != Approval::Decline
+            },
         )
         .map_err(anyhow::Error::msg)?;
         println!("{}", printable(&result));
@@ -215,19 +505,588 @@ impl Chat {
         self.session.save(self.agent.messages())
     }
 
+    fn cmd_model(&mut self, arg: &str) -> Result<()> {
+        let discovered = models::discover(&self.settings);
+        if arg.is_empty() {
+            if discovered.is_empty() {
+                println!(
+                    "{} {}\n  {} {}",
+                    accent("●"),
+                    bold(&self.model.name),
+                    muted("Weights"),
+                    self.model.path.display()
+                );
+                return Ok(());
+            }
+            let kv = self.active_kv_cache();
+            let options: Vec<PickerOption> = discovered
+                .iter()
+                .map(|m| {
+                    let est = self.hw.estimate_tok_s(m, &self.settings, &kv);
+                    PickerOption {
+                        label: m.file_name.clone(),
+                        detail: format!(
+                            "{} · {} ({}) · {:.1} GiB",
+                            m.name,
+                            m.quant.label,
+                            m.quant.tier.label(),
+                            m.size_gib()
+                        ),
+                        badge: format!("~{est:.1} tok/s est."),
+                    }
+                })
+                .collect();
+            let current = discovered
+                .iter()
+                .position(|m| m.path == self.model.path)
+                .unwrap_or(0);
+            let sub = format!(
+                "Active: {} ({}) · KV cache: {kv}",
+                self.model.name, self.model.quant.label
+            );
+            let Some(chosen) = terminal::choose("Select local GGUF model", Some(&sub), &options, current)?
+            else {
+                return Ok(());
+            };
+            let selected = discovered[chosen].clone();
+            let changed = self.switch_model(selected)?;
+            let est = self.estimated_tok_s();
+            if changed {
+                if terminal::interactive() {
+                    self.preload();
+                }
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold(&format!("Model: {} ({})", self.model.name, self.model.quant.label)),
+                    muted(&format!("~{est:.1} tok/s est. · preloading in background…"))
+                );
+            } else {
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold(&format!("{} ({}) is already active", self.model.name, self.model.quant.label)),
+                    muted(&format!("~{est:.1} tok/s est."))
+                );
+            }
+            return Ok(());
+        }
+
+        let selected = models::resolve_arg(arg, &discovered)?;
+        let changed = self.switch_model(selected)?;
+        let est = self.estimated_tok_s();
+        if changed {
+            if terminal::interactive() {
+                self.preload();
+            }
+            println!(
+                "{} {} {}",
+                accent("●"),
+                bold(&format!("Model: {} ({})", self.model.name, self.model.quant.label)),
+                muted(&format!("~{est:.1} tok/s est. · preloading in background…"))
+            );
+        } else {
+            println!(
+                "{} {} {}",
+                accent("●"),
+                bold(&format!("{} ({}) is already active", self.model.name, self.model.quant.label)),
+                muted(&format!("~{est:.1} tok/s est."))
+            );
+        }
+        Ok(())
+    }
+
+    fn cmd_effort(&mut self, arg: &str) -> Result<()> {
+        if !arg.is_empty() {
+            let next = Effort::parse(arg)?;
+            return self.apply_effort(next);
+        }
+
+        let discovered = models::discover(&self.settings);
+        let low_model = models::model_for_effort(Effort::Low, &self.model, &discovered, &self.settings)
+            .unwrap_or(&self.model);
+        let med_model =
+            models::model_for_effort(Effort::Medium, &self.model, &discovered, &self.settings)
+                .unwrap_or(&self.model);
+        let high_model =
+            models::model_for_effort(Effort::High, &self.model, &discovered, &self.settings)
+                .unwrap_or(&self.model);
+
+        let low_est = self.hw.estimate_tok_s(low_model, &self.settings, "q4_0");
+        let med_est = self.hw.estimate_tok_s(med_model, &self.settings, "q8_0");
+        let high_est = self.hw.estimate_tok_s(high_model, &self.settings, "q8_0");
+        let q8_hyp = self
+            .hw
+            .estimate_quant_tok_s(&self.model, 8.5, &self.settings, "q8_0");
+
+        let high_detail = if high_model.quant.tier == models::QuantTier::High {
+            format!(
+                "Deep thinking · high quant ({} weights + q8_0 KV)",
+                high_model.quant.label
+            )
+        } else {
+            format!(
+                "Deep thinking · q8_0 KV on {} (Q8_0 weights ~{q8_hyp:.1} tok/s if built)",
+                high_model.quant.label
+            )
+        };
+
+        let choices = [Effort::Low, Effort::High, Effort::Medium, Effort::Off];
+        let options = vec![
+            PickerOption {
+                label: "low".into(),
+                detail: format!(
+                    "Brief thinking · lower quant ({} weights + q4_0 KV)",
+                    low_model.quant.label
+                ),
+                badge: format!("~{low_est:.1} tok/s est."),
+            },
+            PickerOption {
+                label: "high".into(),
+                detail: high_detail,
+                badge: format!("~{high_est:.1} tok/s est."),
+            },
+            PickerOption {
+                label: "medium".into(),
+                detail: format!(
+                    "Balanced thinking · {} weights + q8_0 KV",
+                    med_model.quant.label
+                ),
+                badge: format!("~{med_est:.1} tok/s est."),
+            },
+            PickerOption {
+                label: "off".into(),
+                detail: format!(
+                    "Direct answers (no thinking) · {} + q4_0 KV",
+                    low_model.quant.label
+                ),
+                badge: format!("~{low_est:.1} tok/s est."),
+            },
+        ];
+        let current = choices.iter().position(|&e| e == self.effort).unwrap_or(0);
+        let sub = format!(
+            "Active: {} ({}) · thinking display: {}",
+            self.model.name,
+            self.model.quant.label,
+            if self.show_thinking { "show" } else { "Thinking…" }
+        );
+        if let Some(i) = terminal::choose("Thinking effort & quantization", Some(&sub), &options, current)? {
+            self.apply_effort(choices[i])?;
+        }
+        Ok(())
+    }
+
+    fn cmd_permissions(&mut self, arg: &str) -> Result<()> {
+        let next = if !arg.is_empty() {
+            Mode::parse(arg)?
+        } else {
+            let modes = [
+                Mode::Default,
+                Mode::AcceptEdits,
+                Mode::Plan,
+                Mode::BypassPermissions,
+            ];
+            let options = vec![
+                PickerOption {
+                    label: "default (ask)".into(),
+                    detail: "Confirm every file edit, file creation, and shell command".into(),
+                    badge: String::new(),
+                },
+                PickerOption {
+                    label: "acceptEdits".into(),
+                    detail: "Auto-allow new files; confirm edits to existing files & shell".into(),
+                    badge: String::new(),
+                },
+                PickerOption {
+                    label: "plan".into(),
+                    detail: "Read-only inspection and planning; edits & shell blocked".into(),
+                    badge: String::new(),
+                },
+                PickerOption {
+                    label: "bypassPermissions".into(),
+                    detail: "Skip approval prompts for edits and shell commands (session only)".into(),
+                    badge: "⚠ dangerous".into(),
+                },
+            ];
+            let current = modes.iter().position(|&m| m == self.mode).unwrap_or(0);
+            let Some(i) = terminal::choose("Permission mode", None, &options, current)? else {
+                return Ok(());
+            };
+            modes[i]
+        };
+        ensure!(
+            !self.locked || next == Mode::Plan,
+            "--read-only locks this session to plan mode"
+        );
+        if next == Mode::BypassPermissions && self.mode != Mode::BypassPermissions {
+            let ok = terminal::approve_action(
+                "Enable bypassPermissions for this session?",
+                "File edits, new files, and shell commands will run without further confirmation.\nThis is never saved to settings.toml. Press Shift+Tab anytime to return to ask mode.",
+                true,
+                false,
+            );
+            if ok == Approval::Decline {
+                return Ok(());
+            }
+        }
+        self.mode = next;
+        if self.mode == Mode::BypassPermissions {
+            println!(
+                "{} {}",
+                red("●"),
+                red("Mode: bypass permissions (session only · Shift+Tab to exit)")
+            );
+        } else {
+            println!("{} {}", accent("●"), bold(&format!("Mode: {}", self.mode.label())));
+        }
+        Ok(())
+    }
+
+    fn cmd_context(&self) {
+        let total = self.settings.context;
+        let reserve = self.agent.effective_max_tokens();
+        let used = self.agent.estimated_tokens();
+        let measured = self.agent.last_input_tokens.is_some();
+        let pct = ((used as f64 / total.max(1) as f64) * 100.0).clamp(0.0, 100.0);
+        let sys_est = (self.agent.messages()[0].to_string().len() / 3) + 450;
+        let conv_est = used.saturating_sub(sys_est);
+        let free = total.saturating_sub(used + reserve);
+
+        let bar_w = 28usize;
+        let filled = ((pct / 100.0) * bar_w as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            accent(&"█".repeat(filled.min(bar_w))),
+            muted(&"░".repeat(bar_w.saturating_sub(filled)))
+        );
+        println!("{} {}", accent("●"), bold("Context usage"));
+        println!(
+            "  [{bar}]  {pct:.0}%  ·  {used} / {total} tokens ({})",
+            if measured { "measured" } else { "estimate" }
+        );
+        println!(
+            "  {}  System & tools   ~{} tokens",
+            muted("⎿"),
+            sys_est.min(used)
+        );
+        println!(
+            "     Conversation     ~{} tokens ({} messages)",
+            conv_est,
+            self.agent.messages().len().saturating_sub(1)
+        );
+        println!(
+            "     Output reserve   {} tokens (effort: {})",
+            reserve,
+            self.effort.label()
+        );
+        println!("     Free headroom    {} tokens", free);
+    }
+
+    fn cmd_status(&self) {
+        let kv = self.active_kv_cache();
+        let est = self.estimated_tok_s();
+        let speed = match self.agent.last_tok_per_sec {
+            Some(real) => format!("{real:.1} tok/s measured (~{est:.1} tok/s est.)"),
+            None => format!("~{est:.1} tok/s est. (no turn measured yet)"),
+        };
+        let server_state = match &self.backend {
+            Some(b) if b.is_ready() => format!("ready (PID {} · {kv} KV)", b.pid()),
+            Some(b) => format!(
+                "preloading… (PID {} · {kv} KV · {:.1}s)",
+                b.pid(),
+                b.elapsed_secs()
+            ),
+            None => "idle (starts on next request)".to_owned(),
+        };
+        println!("{} {}", accent("●"), bold("Luma status"));
+        println!("  {:<16} {} ({:.1} GiB)", muted("Model"), self.model.name, self.model.size_gib());
+        println!("  {:<16} {} · KV cache: {kv}", muted("Quantization"), self.model.quant.label);
+        println!("  {:<16} {}", muted("Weights"), self.model.path.display());
+        println!(
+            "  {:<16} {} · display: {}",
+            muted("Thinking"),
+            self.effort.label(),
+            if self.show_thinking {
+                "show process"
+            } else {
+                "compact \"Thinking…\""
+            }
+        );
+        println!("  {:<16} {speed}", muted("Speed"));
+        println!(
+            "  {:<16} {} ({}% of {} tokens)",
+            muted("Context"),
+            self.agent.estimated_tokens(),
+            self.context_pct(),
+            self.settings.context
+        );
+        let mode_str = if self.mode == Mode::BypassPermissions {
+            red("⚠ bypass permissions (session only)")
+        } else {
+            self.mode.label().to_owned()
+        };
+        println!("  {:<16} {mode_str}", muted("Mode"));
+        println!("  {:<16} {server_state}", muted("Server"));
+        println!("  {:<16} {}", muted("Session"), self.session.id());
+        println!("  {:<16} {}", muted("Workspace"), self.root.display());
+        println!("  {:<16} {}", muted("Settings"), self.config_path.display());
+    }
+
+    fn cmd_cost(&self) {
+        let turns = self
+            .agent
+            .messages()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .count();
+        let avg_speed = if self.agent.speed_samples.is_empty() {
+            None
+        } else {
+            Some(
+                self.agent.speed_samples.iter().sum::<f64>()
+                    / self.agent.speed_samples.len() as f64,
+            )
+        };
+        println!("{} {}", accent("●"), bold("Session usage (100% local)"));
+        println!("  {:<18} $0.00 (local llama.cpp)", muted("API cost"));
+        println!("  {:<18} {} turns · {} tool calls", muted("Activity"), turns, self.agent.total_tool_calls);
+        println!(
+            "  {:<18} {} input · {} output",
+            muted("Session tokens"),
+            self.agent.total_prompt_tokens,
+            self.agent.total_completion_tokens
+        );
+        match avg_speed {
+            Some(avg) => {
+                let peak = self
+                    .agent
+                    .speed_samples
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                println!(
+                    "  {:<18} {avg:.1} tok/s avg · {peak:.1} tok/s peak (~{:.1} tok/s est.)",
+                    muted("Throughput"),
+                    self.estimated_tok_s()
+                );
+            }
+            None => {
+                println!(
+                    "  {:<18} ~{:.1} tok/s est. ({} · {} KV)",
+                    muted("Throughput"),
+                    self.estimated_tok_s(),
+                    self.model.quant.label,
+                    self.active_kv_cache()
+                );
+            }
+        }
+    }
+
+    fn cmd_config(&mut self, arg: &str) -> Result<()> {
+        if arg == "show" || !terminal::interactive() {
+            println!(
+                "{}\n{}",
+                muted(&self.config_path.display().to_string()),
+                toml::to_string_pretty(&self.settings)?
+            );
+            return Ok(());
+        }
+        let options = vec![
+            PickerOption {
+                label: "Thinking display".into(),
+                detail: "Toggle showing live thinking process vs compact \"Thinking…\"".into(),
+                badge: if self.show_thinking {
+                    "show".into()
+                } else {
+                    "Thinking…".into()
+                },
+            },
+            PickerOption {
+                label: "Thinking effort & quant".into(),
+                detail: "Choose low / high / medium / off with estimated tok/s".into(),
+                badge: format!("{} (~{:.1} tok/s)", self.effort.label(), self.estimated_tok_s()),
+            },
+            PickerOption {
+                label: "Model".into(),
+                detail: "Select a local GGUF model".into(),
+                badge: format!("{} ({})", self.model.name, self.model.quant.label),
+            },
+            PickerOption {
+                label: "Permission mode".into(),
+                detail: "Set approval policy for edits and shell commands".into(),
+                badge: self.mode.label().into(),
+            },
+            PickerOption {
+                label: "Auto-tune CPU & GPU".into(),
+                detail: "Maximize GPU VRAM layers (--fit) and CPU decode/prefill threads for this machine".into(),
+                badge: format!(
+                    "{}t / {}bt · ub{}",
+                    self.settings.threads, self.settings.batch_threads, self.settings.micro_batch
+                ),
+            },
+            PickerOption {
+                label: "Save preferences".into(),
+                detail: format!("Write active effort, display, mode & model to {}", self.config_path.display()),
+                badge: "settings.toml".into(),
+            },
+            PickerOption {
+                label: "Show settings.toml".into(),
+                detail: "Print raw configuration file contents".into(),
+                badge: String::new(),
+            },
+        ];
+        let Some(choice) = terminal::choose("Configuration", Some("Adjust session preferences or save defaults"), &options, 0)? else {
+            return Ok(());
+        };
+        match choice {
+            0 => self.toggle_thinking_display(None),
+            1 => self.cmd_effort("")?,
+            2 => self.cmd_model("")?,
+            3 => self.cmd_permissions("")?,
+            4 => {
+                self.settings.apply_hardware_tuning();
+                self.settings.save(&self.config_path)?;
+                self.backend.take();
+                if terminal::interactive() {
+                    self.preload();
+                }
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold("Auto-tuned for this hardware"),
+                    muted(&format!(
+                        "auto-fit GPU ({} MiB reserve) · {} decode / {} batch threads · ub{} (saved; reloading server…)",
+                        self.settings.gpu_reserve_mib,
+                        self.settings.threads,
+                        self.settings.batch_threads,
+                        self.settings.micro_batch
+                    ))
+                );
+            }
+            5 => {
+                self.settings.model_file = self.model.path.clone();
+                self.settings.effort = Some(self.effort);
+                self.settings.thinking = self.effort.thinking_enabled();
+                self.settings.show_thinking = self.show_thinking;
+                let skipped_bypass = self.mode == Mode::BypassPermissions;
+                self.settings.permission_mode = if skipped_bypass {
+                    Mode::Default
+                } else {
+                    self.mode
+                };
+                self.settings.save(&self.config_path)?;
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold("Saved defaults"),
+                    muted(&self.config_path.display().to_string())
+                );
+                if skipped_bypass {
+                    println!(
+                        "  {} {}",
+                        muted("⎿"),
+                        muted("Note: bypassPermissions is never saved; permission_mode saved as default.")
+                    );
+                }
+            }
+            6 => {
+                println!(
+                    "{}\n{}",
+                    muted(&self.config_path.display().to_string()),
+                    toml::to_string_pretty(&self.settings)?
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn cmd_memory(&self) {
+        let files = settings::memory_files(&self.root);
+        println!("{} {}", accent("●"), bold("Project memory"));
+        if files.is_empty() {
+            println!(
+                "  {} {}",
+                muted("⎿"),
+                muted("No AGENTS.md or CLAUDE.md found in workspace root. Run /init to draft one.")
+            );
+            return;
+        }
+        for (name, path, bytes) in files {
+            let note = if bytes > 6144 {
+                format!("{bytes} bytes (first 6 KiB loaded)")
+            } else {
+                format!("{bytes} bytes")
+            };
+            println!(
+                "  {} {:<12} {}  {}",
+                muted("⎿"),
+                bold(&name),
+                muted(&note),
+                muted(&path.display().to_string())
+            );
+        }
+    }
+
+    fn cmd_btw(&mut self, question: &str) -> Result<()> {
+        ensure!(!question.trim().is_empty(), "Usage: /btw <question>");
+        self.connect()?;
+        self.agent.set_effort(self.effort);
+        self.agent.set_show_thinking(self.show_thinking);
+        self.agent
+            .set_supported_efforts(self.model.supported_efforts.clone());
+        self.agent.set_streaming(true);
+        let _ = self.agent.btw(question)?;
+        println!(
+            "  {}",
+            muted("(side answer — not added to conversation history)")
+        );
+        Ok(())
+    }
+
     fn resume(&mut self, arg: &str) -> Result<()> {
         let ids = Session::list(&self.root)?;
         if arg.is_empty() || arg == "list" {
             if ids.is_empty() {
-                eprintln!("No saved conversations in this project.");
+                println!("  {}", muted("No saved conversations in this project."));
+                return Ok(());
             }
-            for (i, id) in ids.iter().take(30).enumerate() {
-                eprintln!("{:>2}  {id}  {}", i + 1, Session::title(&self.root, id)?);
+            if arg == "list" || !terminal::interactive() {
+                for (i, id) in ids.iter().take(30).enumerate() {
+                    println!("  {:>2}  {}  {}", i + 1, muted(id), Session::title(&self.root, id)?);
+                }
+                println!("  {}", muted("Use /resume ID or /resume NUMBER."));
+                return Ok(());
             }
-            if !ids.is_empty() {
-                eprintln!("Use /resume ID or /resume NUMBER.");
-            }
-            return Ok(());
+            let shown: Vec<&String> = ids.iter().take(30).collect();
+            let options: Vec<PickerOption> = shown
+                .iter()
+                .map(|id| {
+                    let title = Session::title(&self.root, id).unwrap_or_default();
+                    PickerOption {
+                        label: if title.is_empty() {
+                            "(untitled session)".into()
+                        } else {
+                            title
+                        },
+                        detail: (*id).clone(),
+                        badge: if id.as_str() == self.session.id() {
+                            "active".into()
+                        } else {
+                            String::new()
+                        },
+                    }
+                })
+                .collect();
+            let current = shown
+                .iter()
+                .position(|id| id.as_str() == self.session.id())
+                .unwrap_or(0);
+            let Some(chosen) = terminal::choose("Resume a saved session", None, &options, current)? else {
+                return Ok(());
+            };
+            let id = shown[chosen].clone();
+            return self.resume(&id);
         }
         let id = if let Ok(i) = arg.parse::<usize>() {
             ids.get(i.wrapping_sub(1))
@@ -237,15 +1096,21 @@ impl Chat {
             arg
         };
         if id == self.session.id() {
-            eprintln!("Already in this session.");
+            println!("  {}", muted("Already in this session."));
             return Ok(());
         }
         let (session, messages) = Session::open(&self.root, Some(id))?;
         self.agent.restore(messages)?;
         self.session = session;
-        eprintln!("Resumed {}", self.session.id());
+        println!(
+            "{} {} {}",
+            accent("●"),
+            bold("Resumed session"),
+            muted(self.session.id())
+        );
         Ok(())
     }
+
     fn rewind(&mut self, arg: &str) -> Result<()> {
         let messages = self.agent.messages();
         let turns: Vec<_> = messages
@@ -253,60 +1118,134 @@ impl Chat {
             .enumerate()
             .filter(|(_, m)| m["role"] == "user")
             .collect();
-        if arg.is_empty() {
-            if turns.is_empty() {
-                eprintln!("No turns to rewind.");
-                return Ok(());
-            }
-            for (i, (_, m)) in turns.iter().enumerate().rev().take(12).rev() {
-                let title: String = m["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(64)
-                    .collect();
-                eprintln!("  {}  {}", i + 1, printable(&title));
-            }
-            eprintln!("Use /rewind NUMBER [both|files|chat] to restore a checkpoint.");
+        if turns.is_empty() {
+            println!("  {}", muted("No turns to rewind."));
             return Ok(());
         }
-        let mut args = arg.split_whitespace();
-        let number = args
-            .next()
-            .unwrap_or("")
-            .parse::<usize>()
-            .context("Use /rewind NUMBER [both|files|chat]")?;
-        let kind = args.next().unwrap_or("both");
-        ensure!(
-            matches!(kind, "both" | "files" | "chat") && args.next().is_none(),
-            "Use /rewind NUMBER [both|files|chat]"
-        );
+
+        let (number, kind) = if arg.is_empty() {
+            if !terminal::interactive() {
+                for (i, (_, m)) in turns.iter().enumerate().rev().take(12).rev() {
+                    let title: String = m["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(64)
+                        .collect();
+                    println!("  {}  {}", i + 1, printable(&title));
+                }
+                println!("  Use /rewind NUMBER [both|files|chat] to restore a checkpoint.");
+                return Ok(());
+            }
+            let recent: Vec<(usize, String)> = turns
+                .iter()
+                .enumerate()
+                .rev()
+                .take(15)
+                .map(|(i, (_, m))| {
+                    let title: String = m["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(60)
+                        .collect();
+                    (i + 1, printable(&title))
+                })
+                .collect();
+            let options: Vec<PickerOption> = recent
+                .iter()
+                .map(|(n, title)| PickerOption {
+                    label: format!("Turn {n}"),
+                    detail: title.clone(),
+                    badge: String::new(),
+                })
+                .collect();
+            let Some(pick) = terminal::choose(
+                "Rewind to before turn",
+                Some("Select a checkpoint (newest first)"),
+                &options,
+                0,
+            )?
+            else {
+                return Ok(());
+            };
+            let turn_num = recent[pick].0;
+            let scope_opts = vec![
+                PickerOption {
+                    label: "both".into(),
+                    detail: "Restore edited files and remove messages from this turn onward".into(),
+                    badge: String::new(),
+                },
+                PickerOption {
+                    label: "files".into(),
+                    detail: "Restore edited files only (keep conversation history)".into(),
+                    badge: String::new(),
+                },
+                PickerOption {
+                    label: "chat".into(),
+                    detail: "Remove messages from this turn onward (keep current files)".into(),
+                    badge: String::new(),
+                },
+            ];
+            let Some(scope) = terminal::choose(
+                &format!("What to restore for turn {turn_num}?"),
+                None,
+                &scope_opts,
+                0,
+            )?
+            else {
+                return Ok(());
+            };
+            let kind = ["both", "files", "chat"][scope].to_owned();
+            (turn_num, kind)
+        } else {
+            let mut args = arg.split_whitespace();
+            let number = args
+                .next()
+                .unwrap_or("")
+                .parse::<usize>()
+                .context("Use /rewind NUMBER [both|files|chat]")?;
+            let kind = args.next().unwrap_or("both").to_owned();
+            ensure!(
+                matches!(kind.as_str(), "both" | "files" | "chat") && args.next().is_none(),
+                "Use /rewind NUMBER [both|files|chat]"
+            );
+            (number, kind)
+        };
+
         let (start, _) = *turns.get(number.wrapping_sub(1)).context("Unknown turn")?;
         let changes = if kind == "chat" {
             None
         } else {
             Some(rewind::Changes::inspect(&self.root, &messages[start..])?)
         };
-        let mut review = match kind {
+        let header = match kind.as_str() {
             "chat" => format!("Remove messages from turn {number} onward?"),
             "files" => format!(
-                "Restore files edited by Luma since turn {number}? The conversation is kept."
+                "Restore files edited by Luma since turn {number}? (conversation kept)"
             ),
             _ => format!("Restore files and remove messages from turn {number} onward?"),
         };
+        let mut body = String::new();
         if let Some(changes) = &changes {
             for path in changes.paths() {
                 ensure!(
-                    self.mode() != Mode::Plan,
+                    self.mode != Mode::Plan,
                     "File rewind requires default or acceptEdits mode"
                 );
-                review.push_str(&format!("\n  Restore {:?}", path.strip_prefix(&self.root)?));
+                body.push_str(&format!(
+                    "Restore {:?}\n",
+                    path.strip_prefix(&self.root)?
+                ));
             }
         }
-        if !approve(&review, true) {
+        if terminal::approve_action(&header, body.trim_end(), true, false) == Approval::Decline {
             return Ok(());
         }
         let mut retained = if kind == "files" {
@@ -333,100 +1272,123 @@ impl Chat {
         }
         self.agent.restore(retained)?;
         self.session.save(self.agent.messages())?;
-        eprintln!("Rewound {kind} to before turn {number}.");
+        println!(
+            "{} {}",
+            accent("●"),
+            bold(&format!("Rewound {kind} to before turn {number}."))
+        );
         Ok(())
     }
-    fn slash(&mut self, line: &str) -> Result<()> {
+
+    fn cmd_history(&self, arg: &str) {
+        let msgs: Vec<_> = self.agent.messages().iter().skip(1).collect();
+        if msgs.is_empty() {
+            println!("  {}", muted("Conversation is empty."));
+            return;
+        }
+        let limit = if matches!(arg, "all" | "full") {
+            msgs.len()
+        } else {
+            16
+        };
+        let start = msgs.len().saturating_sub(limit);
+        if start > 0 {
+            println!(
+                "  {}",
+                muted(&format!("… showing last {limit} of {} entries (use /history all)", msgs.len()))
+            );
+        }
+        for m in &msgs[start..] {
+            let role = m["role"].as_str().unwrap_or("");
+            if role == "tool" {
+                let text = m["content"].as_str().unwrap_or("");
+                let first: String = printable(text).lines().next().unwrap_or("").chars().take(100).collect();
+                println!("  {} {}", muted("⎿"), muted(&first));
+                continue;
+            }
+            if let Some(r) = m["reasoning_content"].as_str().filter(|s| !s.is_empty())
+                && self.show_thinking
+            {
+                let snippet: String = printable(r).chars().take(240).collect();
+                println!("  {}", terminal::dim_italic(&format!("∴ {snippet}")));
+            }
+            let text = m["content"].as_str().unwrap_or("");
+            if !text.is_empty() {
+                let bullet = if role == "user" {
+                    accent("❯")
+                } else {
+                    accent("●")
+                };
+                println!("\n{bullet} {}", printable(text));
+            }
+            for c in m["tool_calls"].as_array().into_iter().flatten() {
+                let name = c["function"]["name"].as_str().unwrap_or("tool");
+                println!("  {} {}", muted("→"), bold(&printable(name)));
+            }
+        }
+    }
+
+    fn slash(&mut self, line: &str) -> Result<bool> {
         let (cmd, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let arg = arg.trim();
-        match cmd {
-            "/" | "/help" => {
-                for (command, desc) in terminal::COMMANDS {
-                    eprintln!("  {command:<14}{desc}");
-                }
-                eprintln!(
-                    "  Shift+Tab cycles modes · Alt+Enter adds a line · Ctrl+C interrupts inference"
+        match cmd.to_ascii_lowercase().as_str() {
+            "/" | "/?" | "/help" => terminal::print_help(),
+            "/exit" | "/quit" => return Ok(false),
+            "/cls" | "/clear-screen" => terminal::clear_screen()?,
+            "/config" | "/settings" => self.cmd_config(arg)?,
+            "/model" => self.cmd_model(arg)?,
+            "/effort" | "/reasoning" => self.cmd_effort(arg)?,
+            "/status" => self.cmd_status(),
+            "/context" | "/tokens" => self.cmd_context(),
+            "/cost" | "/stats" | "/usage" => self.cmd_cost(),
+            "/memory" => self.cmd_memory(),
+            "/btw" => self.cmd_btw(arg)?,
+            "/permissions" | "/mode" => self.cmd_permissions(arg)?,
+            "/plan" => {
+                self.mode = Mode::Plan;
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold("Mode: plan"),
+                    muted("(read-only workspace inspection)")
                 );
-            }
-            "/config" => eprintln!(
-                "{}\n{}",
-                self.config_path.display(),
-                toml::to_string_pretty(&self.settings)?
-            ),
-            "/model" => eprintln!(
-                "Model      {}\nWeights    {:?}",
-                self.model_name, self.settings.model_file
-            ),
-            "/status" => eprintln!(
-                "Model      {}\nWorkspace  {}\nSession    {}\nSettings   {}\nThinking   {}\nMode       {}",
-                self.model_name,
-                self.root.display(),
-                self.session.id(),
-                self.config_path.display(),
-                self.thinking,
-                self.mode().label()
-            ),
-            "/context" => match self.agent.last_input_tokens {
-                Some(n) => eprintln!(
-                    "Last model input: {n} tokens · {} available context · {} output reserve",
-                    self.settings.context, self.settings.max_tokens
-                ),
-                None => eprintln!(
-                    "{} context tokens · {} reserved for output · no input measured yet",
-                    self.settings.context, self.settings.max_tokens
-                ),
-            },
-            "/plan" | "/permissions" => {
-                if cmd == "/permissions" && arg.is_empty() {
-                    eprintln!(
-                        "Current mode: {}. Choose /permissions default, acceptEdits, or plan.",
-                        self.mode().label()
-                    );
-                } else {
-                    let new = if cmd == "/plan" {
-                        Mode::Plan
-                    } else {
-                        Mode::from_str(arg, true).map_err(anyhow::Error::msg)?
-                    };
-                    ensure!(
-                        !self.locked || new == Mode::Plan,
-                        "--read-only locks this session to plan mode"
-                    );
-                    *self.mode.lock().unwrap() = new;
-                    eprintln!("Mode: {}", new.label());
+                if !arg.is_empty() {
+                    let task = references::attach(&self.root, arg)?;
+                    self.turn(&task, true)?;
                 }
             }
-            "/think" => {
-                self.thinking = !self.thinking;
-                eprintln!("Thinking {}", self.thinking);
+            "/think" | "/thinking" | "/verbose" => {
+                let explicit = match arg.to_ascii_lowercase().as_str() {
+                    "" => None,
+                    "on" | "show" | "true" | "1" | "full" | "verbose" => Some(true),
+                    "off" | "hide" | "false" | "0" | "compact" => Some(false),
+                    other => bail!("Unknown /think option {other:?}. Use /think [on|off]."),
+                };
+                self.toggle_thinking_display(explicit);
             }
-            "/new" | "/clear" => {
+            "/clear" | "/reset" | "/new" => {
                 self.session = Session::open(&self.root, None)?.0;
                 self.agent.reset();
-                eprintln!("New session {}", self.session.id());
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold("Cleared conversation"),
+                    muted(&format!("new session {} (previous chats in /resume)", self.session.id()))
+                );
             }
-            "/history" => {
-                for m in self.agent.messages().iter().skip(1) {
-                    if let Some(t) = m["content"].as_str().filter(|s| !s.is_empty()) {
-                        eprintln!("[{}] {}", m["role"].as_str().unwrap_or(""), printable(t));
-                    }
-                    for c in m["tool_calls"].as_array().into_iter().flatten() {
-                        eprintln!(
-                            "  → {}",
-                            printable(c["function"]["name"].as_str().unwrap_or(""))
-                        );
-                    }
-                }
-            }
-            "/rewind" | "/undo" => self.rewind(arg)?,
-            "/resume" => self.resume(arg)?,
-            "/compact" => {
+            "/history" | "/transcript" => self.cmd_history(arg),
+            "/rewind" | "/checkpoint" | "/undo" => self.rewind(arg)?,
+            "/resume" | "/restore" | "/continue" => self.resume(arg)?,
+            "/compact" | "/compress" => {
                 ensure!(
                     self.agent.messages().len() > 1,
                     "No conversation to summarize"
                 );
                 self.connect()?;
-                let summary = self.agent.summary(arg)?;
+                let sp = terminal::Spinner::start("Compacting conversation…");
+                let summary_res = self.agent.summary(arg);
+                sp.clear();
+                let summary = summary_res?;
                 let old = self.session.id().to_owned();
                 self.session.save(self.agent.messages())?;
                 let messages = vec![
@@ -438,10 +1400,20 @@ impl Chat {
                 fresh.save(&messages)?;
                 self.agent.restore(messages)?;
                 self.session = fresh;
-                eprintln!(
-                    "Compacted into {}. Original session: {old}",
-                    self.session.id()
+                println!(
+                    "{} {} {}",
+                    accent("●"),
+                    bold("Compacted conversation"),
+                    muted(&format!("session {} (original kept as {old})", self.session.id()))
                 );
+            }
+            "/init" => {
+                ensure!(
+                    self.mode != Mode::Plan,
+                    "/init needs default or acceptEdits mode to propose AGENTS.md"
+                );
+                let prompt = "Inspect this repository's structure, build files, and existing docs, then create a concise AGENTS.md at the workspace root covering build commands, architecture, and key conventions. Ask before writing if AGENTS.md already exists.";
+                self.turn(prompt, true)?;
             }
             "/diff" if arg.is_empty() => {
                 let mut any = false;
@@ -455,26 +1427,32 @@ impl Chat {
                     let args: serde_json::Value = serde_json::from_str(
                         call["arguments"].as_str().context("Invalid file call")?,
                     )?;
-                    eprintln!(
-                        "{} {:?}{}",
-                        call["name"].as_str().unwrap_or("file"),
+                    println!(
+                        "\n{} {} {}{}",
+                        accent("●"),
+                        bold(call["name"].as_str().unwrap_or("file")),
                         args["path"].as_str().unwrap_or(""),
-                        if restored { " (restored)" } else { "" }
+                        if restored {
+                            format!(" {}", yellow("(restored)"))
+                        } else {
+                            String::new()
+                        }
                     );
                     if let Some(old) = args["old_text"].as_str() {
-                        eprintln!("{}", tools::preview(old, "- "));
+                        terminal::print_colored_diff(&tools::preview(old, "- "));
                     }
                     if let Some(new) = args["new_text"]
                         .as_str()
                         .or_else(|| args["content"].as_str())
                     {
-                        eprintln!("{}", tools::preview(new, "+ "));
+                        terminal::print_colored_diff(&tools::preview(new, "+ "));
                     }
                     any = true;
                 }
                 if !any {
-                    eprintln!(
-                        "No file edits recorded in this conversation. Use /diff git for tracked Git changes."
+                    println!(
+                        "  {}",
+                        muted("No file edits recorded in this session. Use /diff git for tracked Git changes.")
                     );
                 }
             }
@@ -498,14 +1476,14 @@ impl Chat {
                     printable(&String::from_utf8_lossy(&out.stderr))
                 );
                 if out.stdout.is_empty() {
-                    eprintln!("No tracked changes relative to HEAD.");
+                    println!("  {}", muted("No tracked changes relative to HEAD."));
                 } else {
-                    println!("{}", printable(&String::from_utf8_lossy(&out.stdout)));
+                    terminal::print_colored_diff(&String::from_utf8_lossy(&out.stdout));
                 }
             }
-            _ => anyhow::bail!("Unknown command {cmd}. Use /help for available commands."),
+            _ => bail!("Unknown command {cmd}. Type / to browse commands or /help."),
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -540,37 +1518,66 @@ fn run() -> Result<()> {
     if one_shot {
         ensure!(!initial.trim().is_empty(), "Provide a prompt or pipe input");
     }
-    let locked = cli.read_only || !tty;
-    let mode = Arc::new(Mutex::new(if locked {
+    let locked = cli.read_only || (!tty && !cli.dangerously_skip_permissions);
+    let mode = if locked {
         Mode::Plan
+    } else if cli.dangerously_skip_permissions {
+        Mode::BypassPermissions
     } else {
         cli.permission_mode.unwrap_or(s.permission_mode)
-    }));
+    };
     let resume = if cli.continue_last {
         Some("latest")
     } else {
         cli.resume.as_deref()
     };
     let (session, saved) = Session::open(&root, resume)?;
-    let model_name = s.model_name();
-    let prompt = system_prompt(&root, &model_name, &s.model_file)?;
+
+    let hw = HardwareProfile::detect();
+    let discovered = models::discover(&s);
+    let mut model = if let Some(ref spec) = cli.model {
+        models::resolve_arg(spec, &discovered)?
+    } else {
+        ModelInfo::inspect(&s.model_file).unwrap_or_else(|_| ModelInfo::fallback(&s.model_file))
+    };
+
+    let effort = if let Some(e) = cli.effort {
+        e
+    } else if cli.think {
+        Effort::High
+    } else {
+        s.effective_effort()
+    };
+    if cli.model.is_none()
+        && let Some(matched) = models::model_for_effort(effort, &model, &discovered, &s)
+    {
+        model = matched.clone();
+    }
+    let show_thinking = cli.show_thinking || s.show_thinking;
+
+    let prompt = system_prompt(&root, &model.name, &model.path)?;
     let mut agent = Agent::disconnected(&prompt, s.context, s.max_tokens, s.max_steps)?;
+    agent.set_supported_efforts(model.supported_efforts.clone());
     if !saved.is_empty() {
         agent.restore(saved)?;
     }
-    let thinking = cli.think || s.thinking;
+
     let mut chat = Chat {
         root,
         config_path: cfg,
         settings: s,
-        model_name,
+        hw,
+        model,
         agent,
         backend: None,
         session,
-        thinking,
-        mode: mode.clone(),
+        effort,
+        show_thinking,
+        mode,
         locked,
+        notice: None,
     };
+
     if one_shot {
         let task = if tty {
             references::attach(&chat.root, &initial)?
@@ -579,51 +1586,95 @@ fn run() -> Result<()> {
         };
         return chat.turn(&task, false);
     }
-    let mut editor = terminal::editor(mode, locked, &chat.root)?;
-    let columns = editor
-        .dimensions()
-        .map_or(80, |(cols, _)| usize::from(cols));
-    eprint!(
+
+    let columns = terminal::width();
+    let header_model = format!("{} ({})", chat.model.name, chat.model.quant.label);
+    print!(
         "{}",
-        welcome::banner(&chat.model_name, columns, io::stderr().is_terminal())
+        welcome::banner(&header_model, columns, terminal::interactive())
     );
-    eprintln!(
-        " {} tokens\n {}\n /help for commands\n",
-        chat.settings.context,
-        printable(&chat.root.display().to_string())
+    println!(
+        " {}\n {}",
+        muted(&printable(&chat.root.display().to_string())),
+        muted(&format!(
+            "effort: {} (~{:.1} tok/s est.) · thinking: {} · / commands · shift+tab modes · ctrl+o thinking",
+            chat.effort.label(),
+            chat.estimated_tok_s(),
+            if chat.show_thinking { "show" } else { "Thinking…" }
+        ))
     );
+    if chat.mode == Mode::BypassPermissions {
+        println!(
+            " {}",
+            red("⚠ bypass permissions active (--dangerously-skip-permissions) · edits & shell commands run without confirmation · Shift+Tab to exit")
+        );
+    }
+
+    // Start loading the local model server immediately in the background so the
+    // prompt stays responsive while weights load.
+    if terminal::interactive() {
+        chat.preload();
+    }
+
+    let mut input_history: Vec<String> = Vec::new();
+    let mut draft = String::new();
     loop {
-        let line = if !initial.is_empty() {
-            std::mem::take(&mut initial)
+        let action = if !initial.is_empty() {
+            PromptAction::Submit(std::mem::take(&mut initial))
         } else {
-            match editor.readline("luma › ") {
-                Ok(l) => l,
-                Err(ReadlineError::Interrupted) => continue,
-                Err(ReadlineError::Eof) => break,
-                Err(e) => return Err(e.into()),
+            let mut state = chat.prompt_state();
+            chat.notice = None;
+            let act = terminal::prompt(&mut state, &chat.root, &input_history, &mut draft)?;
+            chat.mode = state.mode;
+            act
+        };
+
+        match action {
+            PromptAction::Exit => break,
+            PromptAction::ToggleThinkingDisplay => {
+                chat.toggle_thinking_display(None);
+                continue;
             }
-        };
-        let input = line.trim();
-        if input.is_empty() {
-            continue;
-        }
-        if matches!(input, "/quit" | "/exit") {
-            break;
-        }
-        editor.add_history_entry(input)?;
-        let result = if input.starts_with('/') {
-            chat.slash(input)
-        } else if let Some(cmd) = input.strip_prefix('!') {
-            chat.shell(cmd)
-        } else {
-            references::attach(&chat.root, input).and_then(|text| chat.turn(&text, true))
-        };
-        if let Err(e) = result {
-            eprintln!("{}", printable(&format!("{e:#}")));
+            PromptAction::ClearScreen => {
+                terminal::clear_screen()?;
+                continue;
+            }
+            PromptAction::Rewind => {
+                if let Err(e) = chat.rewind("") {
+                    eprintln!("  {}", red(&printable(&format!("{e:#}"))));
+                }
+                continue;
+            }
+            PromptAction::Submit(line) => {
+                let input = line.trim();
+                if input.is_empty() {
+                    continue;
+                }
+                if input_history.last().map(String::as_str) != Some(input) {
+                    input_history.push(input.to_owned());
+                }
+                let result = if input.starts_with('/') {
+                    chat.slash(input)
+                } else if let Some(cmd) = input.strip_prefix('!') {
+                    chat.shell(cmd).map(|()| true)
+                } else {
+                    references::attach(&chat.root, input)
+                        .and_then(|text| chat.turn(&text, true))
+                        .map(|()| true)
+                };
+                match result {
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(e) => {
+                        eprintln!("  {} {}", red("✗"), printable(&format!("{e:#}")));
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("luma: {}", printable(&format!("{e:#}")));

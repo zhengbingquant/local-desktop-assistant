@@ -44,17 +44,17 @@ struct Options {
     batch_threads: Option<usize>,
     #[arg(global=true, long,default_value_t=512,value_parser=clap::value_parser!(u32).range(128..=4096))]
     gpu_reserve_mib: u32,
-    #[arg(global=true, long,default_value="q8_0",value_parser=["q8_0","f16"])]
+    #[arg(global=true, long,default_value="q8_0",value_parser=["q4_0","q8_0","f16"])]
     kv_cache_type: String,
     #[arg(global=true, long,default_value="auto",value_parser=["auto","none","draft-mtp","ngram-mod","ngram-simple"])]
     speculative: String,
     #[arg(global = true, long)]
     draft_model: Option<PathBuf>,
-    #[arg(global=true, long,default_value="medium",value_parser=["none","low","medium","high"])]
+    #[arg(global=true, long,default_value="low",value_parser=["off","none","low","medium","high"])]
     reasoning_effort: String,
     #[arg(global=true, long,default_value_t=512,value_parser=clap::value_parser!(u32).range(0..=8192))]
     thinking_budget: u32,
-    #[arg(global=true, long,default_value="show",value_parser=["show","hide"])]
+    #[arg(global=true, long,default_value="hide",value_parser=["show","hide"])]
     thinking_display: String,
     #[arg(global=true, long,default_value="off",value_parser=["off","auto"])]
     web_mode: String,
@@ -62,6 +62,9 @@ struct Options {
     enable_web: bool,
     #[arg(global = true, long)]
     disable_web: bool,
+    /// Skip all tool approval prompts for this session (sets Full access mode)
+    #[arg(global = true, long)]
+    dangerously_skip_permissions: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

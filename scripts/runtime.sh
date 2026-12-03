@@ -53,13 +53,19 @@ install_runtime() {
 }
 
 convert() {
+    local quant="${1:-Q4_K_M}"
+    if [[ ! "$quant" =~ ^[A-Za-z0-9_]+$ ]]; then
+        echo "Invalid quantization name: $quant (try Q4_K_M, Q6_K, or Q8_0)" >&2
+        return 2
+    fi
+    local target="$models/Qwen3.8-27B-${quant}.gguf"
     if [[ ! -r "$source_dir/.verified" || "$(<"$source_dir/.verified")" != "$revision" ]]; then
         echo "Run scripts/download.py to verify the pinned Qwen checkpoint first." >&2
         return 1
     fi
     mkdir -p "$models"
-    if [[ -f "$model" && -r "$model.sha256" ]] && (cd "$models" && sha256sum --status -c "${model##*/}.sha256"); then
-        echo "$model is verified."
+    if [[ -f "$target" && -r "$target.sha256" ]] && (cd "$models" && sha256sum --status -c "${target##*/}.sha256"); then
+        echo "$target is verified."
         return
     fi
     local intermediate="$models/.Qwen3.8-27B-BF16.gguf"
@@ -71,12 +77,12 @@ convert() {
                 --outtype bf16 --outfile "$intermediate.partial" --model-name Qwen3.8-27B
         mv -- "$intermediate.partial" "$intermediate"
     fi
-    "$runtime/bin/llama-quantize" --max-buffer-size 512 "$intermediate" "$model.partial" Q4_K_M "$threads"
-    mv -- "$model.partial" "$model"
-    (cd "$models" && sha256sum "${model##*/}" >"${model##*/}.sha256.partial")
-    mv -- "$model.sha256.partial" "$model.sha256"
+    "$runtime/bin/llama-quantize" --max-buffer-size 512 "$intermediate" "$target.partial" "$quant" "$threads"
+    mv -- "$target.partial" "$target"
+    (cd "$models" && sha256sum "${target##*/}" >"${target##*/}.sha256.partial")
+    mv -- "$target.sha256.partial" "$target.sha256"
     rm -- "$intermediate"
-    echo "Built and hashed $model"
+    echo "Built and hashed $target"
 }
 
 mkdir -p "$runtime"
@@ -84,6 +90,6 @@ exec 9>"$runtime/.install.lock"
 flock 9
 case "${1:-}" in
     install) install_runtime ;;
-    convert) convert ;;
-    *) echo "Usage: $0 {install|convert}" >&2; exit 2 ;;
+    convert) convert "${2:-Q4_K_M}" ;;
+    *) echo "Usage: $0 {install|convert [Q4_K_M|Q6_K|Q8_0|...]}" >&2; exit 2 ;;
 esac
