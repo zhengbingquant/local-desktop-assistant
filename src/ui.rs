@@ -50,16 +50,8 @@ pub fn muted(s: &str) -> String {
     paint(s, "38;5;245")
 }
 pub fn welcome(workspace: &std::path::Path, model: &str) {
-    println!(
-        "\n  {}  {}",
-        accent("Luma"),
-        muted(env!("CARGO_PKG_VERSION"))
-    );
-    println!(
-        "  {}\n  {}\n",
-        safe(&workspace.display().to_string()),
-        muted(&format!("{} · local inference", safe(model)))
-    );
+    print!("{}", crate::welcome::banner(model, width(), interactive()));
+    println!("  {}\n", safe(&workspace.display().to_string()));
 }
 pub fn help() {
     for (cmd, desc) in COMMANDS {

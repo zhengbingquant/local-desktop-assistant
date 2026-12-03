@@ -3,12 +3,23 @@ name = "luma"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Local-first terminal coding assistant"
+description = "Local-first terminal coding assistant for Linux and Windows"
 
 [dependencies]
 anyhow = "1"
-chrono = "0.4"
 clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rustyline = { version = "17", default-features = false, features = ["custom-bindings", "derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+chrono = "0.4"
 crossterm = "0.29"
 ctrlc = "3"
 dunce = "1"
@@ -18,8 +29,6 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 scraper = "0.24"
-serde_json = "1"
-sha2 = "0.10"
 similar = "2"
 tempfile = "3"
 unicode-width = "0.2"

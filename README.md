@@ -1,5 +1,16 @@
 # Luma
 
+![Luma’s cyan LOCALAI terminal wordmark and active model](docs/welcome.png)
+
+Luma is a local Rust coding assistant. Start it with `luma` in a project directory to inspect code, review changes, and run commands with your approval.
+
+| Platform | Getting started |
+| --- | --- |
+| Linux | [Install from the original Qwen weights, configure permissions, and use the terminal](docs/linux.md). Run `luma doctor` to inspect the installed model and GPU profile. |
+| Windows | Follow the setup below. Launch with `luma` or `Start Assistant.bat`. |
+
+## Luma for Windows
+
 A local coding agent for Windows, written in Rust. Luma streams answers from a GGUF model through llama.cpp, reads and edits project files, and runs PowerShell commands with the permissions you choose. Web research starts off. Your project, prompts, and saved conversations stay on your machine during local tasks.
 
 ## Build and launch

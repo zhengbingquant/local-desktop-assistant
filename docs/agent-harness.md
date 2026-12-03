@@ -44,3 +44,9 @@ Luma opens the existing `%LOCALAPPDATA%\LocalAssistant\sessions\history.sqlite3`
 - `/new` records an empty workspace selection. Quitting immediately leaves that selection intact on the next launch.
 - Existing profile JSON and timestamped archives import at startup. Opening a workspace imports its legacy `.local_assistant\chat-session.json`. A content-based ID makes imports repeatable after an interruption. The source is removed after commit if its size and modification time still match.
 - `/delete` and `/delete all` require confirmation. SQLite secure deletion is enabled. Backups and filesystem snapshots have independent retention. [SQLite secure deletion](https://www.sqlite.org/pragma.html#pragma_secure_delete)
+
+## Linux terminal implementation
+
+The root Cargo package builds the `luma` executable on both platforms. Linux uses an independent agent loop in `src/linux/` and its existing file-based sessions. Windows keeps its original entry code in `src/windows.rs`, command shims and SQLite store. Both entry points render the LOCALAI wordmark from `src/welcome.rs`. Linux inference defaults come from measurements with the original Qwen checkpoint quantized on a Linux RTX 4050 laptop. The Windows measurements use a different runtime and workload. A speed ratio between those measurements would mix setup differences with agent behavior.
+
+Luma loads the server on demand, checks native tool schemas and tracks confirmed file edits for rewind. Plan mode filters the advertised tools and checks the allowlist again at dispatch. A model interruption discards incomplete calls, frees the server and lets the next turn reload it. These controls follow the public CLI and interaction references. [Linux usage](linux.md) · [Claude Code interactive controls](https://code.claude.com/docs/en/interactive-mode) · [Claude Code checkpointing](https://code.claude.com/docs/en/checkpointing)
