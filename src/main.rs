@@ -1,4 +1,5 @@
 //! Luma's native terminal entry point.
+mod gguf;
 mod welcome;
 
 #[cfg(target_os = "linux")]

@@ -31,6 +31,7 @@ Reference a workspace file with `@src/main.rs` or `@"notes with spaces.txt"`. Ty
 | `/rewind`, `/rewind N` | List turns or review a restore to before turn N. Append `files`, `chat`, or `both` to select what to restore. File changes made through shell commands are outside file rewind. |
 | `/resume`, `/resume ID`, `/resume N` | List conversations in this workspace or switch to one. `luma -c` continues the latest saved session. |
 | `/compact [focus]` | Ask Qwen for a continuation summary. Start a new conversation with it and keep the original session. |
+| `/model` | Show the model name from the selected GGUF and its weights path without starting inference. Luma includes the same identity in the model’s system prompt. |
 | `/history`, `/context`, `/status` | Read the transcript, last measured input size, or active settings. |
 | `/clear`, `/think`, `/quit` | Start a fresh conversation, toggle reasoning, or exit. |
 

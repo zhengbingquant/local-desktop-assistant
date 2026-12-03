@@ -86,6 +86,7 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         cfg.display(),
         data_dir()?.display()
     );
+    println!("Model      {}", s.model_name());
     let mut ready = true;
     for (label, path) in [("Runtime", &s.server_binary), ("Weights", &s.model_file)] {
         match std::fs::metadata(path) {
@@ -119,7 +120,10 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
     }
     let marker = data_dir()?.join("source/Qwen3.8-27B/.verified");
     if let Ok(rev) = std::fs::read_to_string(marker) {
-        println!("Source     Qwen/Qwen3.8-27B @ {}", rev.trim());
+        println!(
+            "Installed source snapshot   Qwen/Qwen3.8-27B @ {}",
+            rev.trim()
+        );
     }
     println!(
         "Inference  {} context · {} GPU layers · {} decode / {} batch threads · batch {} / {} · {} MTP draft tokens\nAgent      {} output tokens · {} steps · thinking {}",
@@ -145,6 +149,7 @@ struct Chat {
     root: PathBuf,
     config_path: PathBuf,
     settings: Settings,
+    model_name: String,
     agent: Agent,
     backend: Option<Backend>,
     session: Session,
@@ -166,7 +171,7 @@ impl Chat {
         self.backend.take();
         let server = Backend::start(&self.settings)?;
         self.agent
-            .attach(&server.base, "qwen-local", Some(server.pid()))?;
+            .attach(&server.base, backend::API_ALIAS, Some(server.pid()))?;
         self.backend = Some(server);
         Ok(())
     }
@@ -348,8 +353,13 @@ impl Chat {
                 self.config_path.display(),
                 toml::to_string_pretty(&self.settings)?
             ),
+            "/model" => eprintln!(
+                "Model      {}\nWeights    {:?}",
+                self.model_name, self.settings.model_file
+            ),
             "/status" => eprintln!(
-                "Workspace  {}\nSession    {}\nSettings   {}\nThinking   {}\nMode       {}",
+                "Model      {}\nWorkspace  {}\nSession    {}\nSettings   {}\nThinking   {}\nMode       {}",
+                self.model_name,
                 self.root.display(),
                 self.session.id(),
                 self.config_path.display(),
@@ -542,8 +552,9 @@ fn run() -> Result<()> {
         cli.resume.as_deref()
     };
     let (session, saved) = Session::open(&root, resume)?;
-    let mut agent =
-        Agent::disconnected(&system_prompt(&root)?, s.context, s.max_tokens, s.max_steps)?;
+    let model_name = s.model_name();
+    let prompt = system_prompt(&root, &model_name, &s.model_file)?;
+    let mut agent = Agent::disconnected(&prompt, s.context, s.max_tokens, s.max_steps)?;
     if !saved.is_empty() {
         agent.restore(saved)?;
     }
@@ -552,6 +563,7 @@ fn run() -> Result<()> {
         root,
         config_path: cfg,
         settings: s,
+        model_name,
         agent,
         backend: None,
         session,
@@ -571,16 +583,9 @@ fn run() -> Result<()> {
     let columns = editor
         .dimensions()
         .map_or(80, |(cols, _)| usize::from(cols));
-    let model = chat
-        .settings
-        .model_file
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let model = model.strip_suffix("-Q4_K_M").unwrap_or(&model);
     eprint!(
         "{}",
-        welcome::banner(model, columns, io::stderr().is_terminal())
+        welcome::banner(&chat.model_name, columns, io::stderr().is_terminal())
     );
     eprintln!(
         " {} tokens\n {}\n /help for commands\n",

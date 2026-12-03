@@ -426,6 +426,10 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
     let exe = home.join("runtime/llama.cpp/llama-completion.exe");
     ensure!(exe.is_file(), "Install llama.cpp with luma install-runtime");
     let reasoning_on = model.reasoning && opt.reasoning_effort != "none";
+    let prompt = format!(
+        "You are Luma, a local assistant powered by {:?}. When asked which model you are, give that name. Be clear, practical, and concise.",
+        model.name
+    );
     let mut cmd = Command::new(exe);
     cmd.arg("--model").arg(&model.path).args([
         "--conversation",
@@ -434,7 +438,7 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
         "--offline",
         "--jinja",
         "--system-prompt",
-        "You are a helpful local assistant. Be clear, practical, and concise by default. Be honest when uncertain.",
+        &prompt,
         "--verbosity",
         "1",
         "--no-log-prefix",

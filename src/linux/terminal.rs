@@ -46,6 +46,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/compact", "Summarize this conversation into a new session"),
     ("/clear", "Start a fresh session"),
     ("/status", "Show active session and workspace"),
+    ("/model", "Show the selected model and exact weights file"),
     ("/config", "Show Luma settings and their file location"),
     ("/think", "Toggle Qwen reasoning"),
     ("/quit", "Exit"),

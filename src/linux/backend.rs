@@ -12,6 +12,8 @@ use std::{
 
 use crate::settings::{Settings, data_dir, lock, private_dir};
 
+pub const API_ALIAS: &str = "luma-local";
+
 pub struct Backend {
     pub base: String,
     child: Child,
@@ -58,7 +60,7 @@ impl Backend {
             .arg(&s.model_file)
             .args([
                 "--alias",
-                "qwen-local",
+                API_ALIAS,
                 "--host",
                 "127.0.0.1",
                 "--port",

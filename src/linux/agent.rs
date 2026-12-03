@@ -248,7 +248,7 @@ impl Agent {
         checkpoint: &mut dyn FnMut(&[Value]) -> Result<()>,
     ) -> Result<String> {
         for step in 1..=self.max_steps {
-            eprintln!("  Qwen · step {step}/{}", self.max_steps);
+            eprintln!("  Luma · step {step}/{}", self.max_steps);
             let guard = self
                 .server_pid
                 .map(crate::interrupt::Inference::watch)
