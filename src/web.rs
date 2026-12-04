@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::{
     io::Read,
     net::{IpAddr, ToSocketAddrs},
+    sync::LazyLock,
     time::Duration,
 };
 
@@ -105,13 +106,15 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
         url.query_pairs_mut().append_pair("q", q);
         let (body, _) = fetch(url)?;
         let page = Html::parse_document(&body);
-        let rows = Selector::parse(".result").unwrap();
-        let links = Selector::parse("a.result__a").unwrap();
-        let snippets = Selector::parse(".result__snippet").unwrap();
+        static ROWS: LazyLock<Selector> = LazyLock::new(|| Selector::parse(".result").unwrap());
+        static LINKS: LazyLock<Selector> =
+            LazyLock::new(|| Selector::parse("a.result__a").unwrap());
+        static SNIPPETS: LazyLock<Selector> =
+            LazyLock::new(|| Selector::parse(".result__snippet").unwrap());
         let mut hits = Vec::new();
         let base_ddg = Url::parse("https://duckduckgo.com/")?;
-        for row in page.select(&rows).take(5) {
-            if let Some(a) = row.select(&links).next() {
+        for row in page.select(&ROWS).take(5) {
+            if let Some(a) = row.select(&LINKS).next() {
                 let raw = a.value().attr("href").unwrap_or("");
                 let Ok(href) = base_ddg.join(raw) else {
                     continue;
@@ -125,7 +128,7 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
                     "{}\n{}\n{}",
                     a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "),
                     dest,
-                    row.select(&snippets)
+                    row.select(&SNIPPETS)
                         .next()
                         .map(|s| s.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "))
                         .unwrap_or_default()

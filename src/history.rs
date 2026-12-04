@@ -285,13 +285,19 @@ pub fn legacy(
     }
     if !calls.is_empty() {
         let mut cleaned = s.to_string();
-        spans.sort_by_key(|r| r.start);
-        let mut bound = s.len();
-        for r in spans.into_iter().rev() {
-            if r.end <= bound {
-                bound = r.start;
-                cleaned.replace_range(r, "");
+        spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+        for r in spans {
+            if let Some(last) = merged.last_mut()
+                && r.start <= last.end
+            {
+                last.end = last.end.max(r.end);
+            } else {
+                merged.push(r);
             }
+        }
+        for r in merged.into_iter().rev() {
+            cleaned.replace_range(r, "");
         }
         m["content"] = cleaned.trim().into();
         m["tool_calls"] = calls.into();

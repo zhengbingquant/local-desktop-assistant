@@ -10,7 +10,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -21,6 +21,18 @@ use crate::settings::{Settings, data_dir, lock, private_dir};
 use crate::terminal::{Spinner, muted};
 
 pub const API_ALIAS: &str = "luma-local";
+pub const STATE_LOADING: u8 = 0;
+pub const STATE_READY: u8 = 1;
+pub const STATE_FAILED: u8 = 2;
+
+fn pid_dead(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    stat.rsplit_once(") ")
+        .and_then(|(_, rest)| rest.bytes().next())
+        .is_some_and(|state| matches!(state, b'Z' | b'X' | b'x'))
+}
 
 fn generate_api_key() -> String {
     let mut bytes = [0u8; 24];
@@ -41,15 +53,15 @@ pub struct Backend {
     pub base: String,
     pub api_key: String,
     origin: String,
-    pub model_path: PathBuf,
-    pub model_name: String,
-    pub quant_label: String,
-    pub kv_cache: String,
+    model_path: PathBuf,
+    model_name: String,
+    quant_label: String,
+    kv_cache: String,
     child: Child,
     _guard: File,
     log_path: PathBuf,
     started: Instant,
-    ready: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
     stop_probe: Arc<AtomicBool>,
     probe: Option<JoinHandle<()>>,
 }
@@ -60,15 +72,19 @@ impl Backend {
     }
 
     pub fn alive(&mut self) -> Result<bool> {
-        Ok(self.child.try_wait()?.is_none())
+        let running = self.child.try_wait()?.is_none();
+        if !running {
+            self.state.store(STATE_FAILED, Ordering::Release);
+        }
+        Ok(running)
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == STATE_READY
     }
 
-    pub fn ready_flag(&self) -> Arc<AtomicBool> {
-        self.ready.clone()
+    pub fn state_flag(&self) -> Arc<AtomicU8> {
+        self.state.clone()
     }
 
     pub fn elapsed_secs(&self) -> f32 {
@@ -131,6 +147,7 @@ impl Backend {
                 "--offline",
                 "--no-ui",
                 "--no-agent",
+                "--no-reasoning-preserve",
                 "--cache-ram",
                 "512",
                 "--ctx-size",
@@ -192,27 +209,33 @@ impl Backend {
             .spawn()
             .with_context(|| format!("Could not launch {}", s.server_binary.display()))?;
 
-        let ready = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(AtomicU8::new(STATE_LOADING));
         let stop_probe = Arc::new(AtomicBool::new(false));
         let health_url = format!("{origin}/health");
         let probe_key = api_key.clone();
-        let ready_bg = ready.clone();
+        let state_bg = state.clone();
         let stop_bg = stop_probe.clone();
+        let child_pid = child.id();
         let probe = thread::spawn(move || {
             let Ok(client) = Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_millis(800))
                 .build()
             else {
+                state_bg.store(STATE_FAILED, Ordering::Release);
                 return;
             };
             let start = Instant::now();
             while !stop_bg.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(240) {
+                if pid_dead(child_pid) {
+                    state_bg.store(STATE_FAILED, Ordering::Release);
+                    return;
+                }
                 if let Ok(resp) = client.get(&health_url).bearer_auth(&probe_key).send()
                     && resp.status().is_success()
                 {
-                    ready_bg.store(true, Ordering::Release);
-                    break;
+                    state_bg.store(STATE_READY, Ordering::Release);
+                    return;
                 }
                 for _ in 0..5 {
                     if stop_bg.load(Ordering::Relaxed) {
@@ -220,6 +243,9 @@ impl Backend {
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
+            }
+            if !stop_bg.load(Ordering::Relaxed) {
+                state_bg.store(STATE_FAILED, Ordering::Release);
             }
         });
 
@@ -235,7 +261,7 @@ impl Backend {
             _guard: guard,
             log_path,
             started: Instant::now(),
-            ready,
+            state,
             stop_probe,
             probe: Some(probe),
         })
@@ -283,7 +309,7 @@ impl Backend {
                 .send()
                 && response.status().is_success()
             {
-                self.ready.store(true, Ordering::Release);
+                self.state.store(STATE_READY, Ordering::Release);
                 break;
             }
             if self.started.elapsed() > Duration::from_secs(240) {

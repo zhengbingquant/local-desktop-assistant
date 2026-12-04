@@ -100,24 +100,6 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Use the GGUF's model name even when the file has been renamed.
-    pub fn model_name(&self) -> String {
-        let fields = crate::gguf::metadata(&self.model_file, Some("general.name")).ok();
-        let stem = self
-            .model_file
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let raw = fields
-            .as_ref()
-            .and_then(|m| m.get("general.name"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(&stem);
-        raw.chars().filter(|c| !c.is_control()).take(256).collect()
-    }
-
     pub fn effective_effort(&self) -> crate::models::Effort {
         self.effort.unwrap_or(if self.thinking {
             crate::models::Effort::Medium
@@ -143,7 +125,7 @@ impl Settings {
             model_file: data.join("models/Qwen3.8-27B-Q4_K_M.gguf"),
             server_binary: data.join("runtime/bin/llama-server"),
             context: 16384,
-            max_tokens: 1536,
+            max_tokens: 2048,
             max_steps: 16,
             threads: ((logical * 2) / 3).clamp(4, 16) as u16,
             batch_threads: logical.clamp(4, 32) as u16,

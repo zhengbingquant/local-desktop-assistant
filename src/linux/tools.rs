@@ -1,6 +1,5 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
@@ -35,8 +34,8 @@ pub fn definitions() -> Value {
         ),
         schema(
             "search_files",
-            "Find case-sensitive literal text in workspace UTF-8 files. Returns path, line and excerpt.",
-            json!({"query":string,"path":path}),
+            "Find literal text in workspace UTF-8 files (skips .gitignore matches, secrets, and binary files). Returns path, line and excerpt.",
+            json!({"query":string,"path":path,"case_insensitive":{"type":"boolean"}}),
             &["query"]
         ),
         schema(
@@ -103,11 +102,24 @@ pub(crate) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, String> {
     for part in Path::new(raw).components() {
         match part {
             Component::CurDir => continue,
-            Component::Normal(name) => path.push(name),
+            Component::Normal(name) => {
+                if crate::policy::is_secret_name(&name.to_string_lossy()) {
+                    return Err("Access to secret or credential files is blocked".into());
+                }
+                path.push(name);
+            }
             _ => return Err("Use a workspace-relative path without '..'".into()),
         }
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_symlink() => path = fs::canonicalize(&path).map_err(reason)?,
+            Ok(meta) if meta.is_symlink() => {
+                path = fs::canonicalize(&path).map_err(reason)?;
+                if path
+                    .file_name()
+                    .is_some_and(|n| crate::policy::is_secret_name(&n.to_string_lossy()))
+                {
+                    return Err("Access to secret or credential files is blocked".into());
+                }
+            }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(reason(err)),
@@ -210,21 +222,27 @@ fn read_file(path: &Path, args: &Value) -> Result<String, String> {
     Ok(output.finish("[no lines in this range]"))
 }
 
-fn ignored_dir(name: &OsStr) -> bool {
-    [
-        ".git",
-        ".hg",
-        ".svn",
-        "node_modules",
-        "target",
-        ".venv",
-        "__pycache__",
-    ]
-    .iter()
-    .any(|ignored| name == OsStr::new(ignored))
+fn find_in_line(line: &str, needle: &str, needle_lower: Option<&str>) -> Option<usize> {
+    if let Some(lower_q) = needle_lower {
+        if line.is_ascii() && lower_q.is_ascii() {
+            let h = line.as_bytes();
+            let n = lower_q.as_bytes();
+            return h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n));
+        }
+        line.to_lowercase().find(lower_q)
+    } else {
+        line.find(needle)
+    }
 }
 
-fn explore(root: &Path, start: &Path, depth: usize, query: Option<&str>) -> Result<String, String> {
+fn explore(
+    root: &Path,
+    start: &Path,
+    depth: usize,
+    query: Option<(&str, bool)>,
+) -> Result<String, String> {
+    let ignore = crate::policy::load_root_gitignore(root);
+    let needle_lower = query.and_then(|(q, ci)| ci.then(|| q.to_lowercase()));
     let mut output = Listing::new();
     let mut stack = vec![(start.to_path_buf(), 0)];
     let mut seen = 0;
@@ -253,14 +271,24 @@ fn explore(root: &Path, start: &Path, depth: usize, query: Option<&str>) -> Resu
                     break;
                 }
                 let entry = entry.map_err(reason)?;
-                if !(entry.file_type().map_err(reason)?.is_dir() && ignored_dir(&entry.file_name()))
+                let is_dir = entry.file_type().map_err(reason)?.is_dir();
+                let fname = entry.file_name();
+                let name = fname.to_string_lossy();
+                if crate::policy::is_secret_name(&name)
+                    || (is_dir && crate::policy::is_ignored_dir(&name))
+                    || (!is_dir && query.is_some() && crate::policy::is_binary_asset(&name))
                 {
-                    paths.push(entry.path());
+                    continue;
                 }
+                let entry_path = entry.path();
+                if ignore.matched(&entry_path, is_dir).is_ignore() {
+                    continue;
+                }
+                paths.push(entry_path);
             }
             paths.sort_unstable();
             stack.extend(paths.into_iter().rev().map(|p| (p, level + 1)));
-        } else if let Some(needle) = query {
+        } else if let Some((needle, _)) = query {
             if !meta.is_file() || meta.len() > FILE_BYTES as u64 {
                 continue;
             }
@@ -271,8 +299,8 @@ fn explore(root: &Path, start: &Path, depth: usize, query: Option<&str>) -> Resu
             }
             let Ok(text) = load_text(&path) else { continue };
             for (i, line) in text.lines().enumerate() {
-                if let Some(index) = line.find(needle) {
-                    let mut left = index.saturating_sub(80);
+                if let Some(index) = find_in_line(line, needle, needle_lower.as_deref()) {
+                    let mut left = index.min(line.len()).saturating_sub(80);
                     while !line.is_char_boundary(left) {
                         left += 1;
                     }
@@ -392,7 +420,7 @@ pub(crate) fn publish(path: &Path, original: Option<&str>, changed: &str) -> Res
     let parent = path.parent().ok_or("File needs a parent directory")?;
     fs::create_dir_all(parent).map_err(reason)?;
     let temp = parent.join(format!(
-        ".qwen-write-{}-{}",
+        ".luma-write-{}-{}",
         std::process::id(),
         TEMP_ID.fetch_add(1, Ordering::Relaxed)
     ));
@@ -414,7 +442,24 @@ pub(crate) fn publish(path: &Path, original: Option<&str>, changed: &str) -> Res
             }
             fs::rename(&temp, path).map_err(reason)?;
         } else {
-            fs::hard_link(&temp, path).map_err(reason)?;
+            match fs::hard_link(&temp, path) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    let mut created = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .map_err(reason)?;
+                    created.write_all(changed.as_bytes()).map_err(reason)?;
+                    created.sync_all().map_err(reason)?;
+                }
+                Err(err) => return Err(reason(err)),
+            }
         }
         Ok(())
     })();
@@ -593,11 +638,15 @@ pub fn execute(
             if query.is_empty() {
                 return Err("query must be non-empty".into());
             }
+            let ci = args
+                .get("case_insensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             explore(
                 &root,
                 &resolve(&root, optional_path(args, "path")?)?,
                 usize::MAX,
-                Some(query),
+                Some((query, ci)),
             )
         }
         "read_file" => read_file(&resolve(&root, required(args, "path")?)?, args),
@@ -617,7 +666,7 @@ mod tests {
     impl Workspace {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
-                "qwen-tools-test-{}-{}",
+                "luma-tools-test-{}-{}",
                 std::process::id(),
                 TEMP_ID.fetch_add(1, Ordering::Relaxed)
             ));

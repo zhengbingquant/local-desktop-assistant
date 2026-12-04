@@ -85,6 +85,7 @@ impl Server {
                 "--offline",
                 "--no-webui",
                 "--no-agent",
+                "--no-reasoning-preserve",
                 "--reasoning",
                 if m.reasoning { "on" } else { "off" },
             ]);
@@ -313,7 +314,10 @@ impl Server {
             ) {
                 usage = Some((p + c) as usize);
             }
-            if let Some(n) = v["timings"]["predicted_per_second"].as_f64() {
+            if let Some(n) = v["timings"]["predicted_per_second"]
+                .as_f64()
+                .filter(|n| *n > 0.0)
+            {
                 speed = Some(n);
             }
             let ch = &v["choices"][0];
@@ -386,7 +390,14 @@ impl Server {
             &mut think_started,
         );
         if status_shown {
+            let secs = think_started.map_or(0.0, |i| i.elapsed().as_secs_f32());
             print!("\r\x1b[2K");
+            if !reasoning.trim().is_empty() {
+                println!(
+                    "  {}",
+                    crate::ui::muted(&format!("∴ Thought for {secs:.1}s (ctrl+o to show)"))
+                );
+            }
         }
         if printed_any {
             println!();

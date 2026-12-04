@@ -10,7 +10,7 @@ use reqwest::{StatusCode, Url, redirect};
 use serde_json::{Value, json};
 
 use crate::models::Effort;
-use crate::terminal::{self, Spinner, accent, bold, dim_italic, muted, red};
+use crate::terminal::{self, Approval, Spinner, accent, bold, dim_italic, muted, red};
 use crate::tools;
 
 pub struct Agent {
@@ -24,6 +24,9 @@ pub struct Agent {
     effort: Effort,
     show_thinking: bool,
     supported_efforts: Vec<String>,
+    sampling_temp: Option<f64>,
+    sampling_top_p: Option<f64>,
+    sampling_top_k: Option<u64>,
     streaming: bool,
     count_endpoint: bool,
     history: Vec<Value>,
@@ -32,6 +35,7 @@ pub struct Agent {
     accept_edits: bool,
     bypass_permissions: bool,
     server_pid: Option<u32>,
+    known_history_len: usize,
     pub last_input_tokens: Option<usize>,
     pub last_output_tokens: Option<usize>,
     pub last_tok_per_sec: Option<f64>,
@@ -72,6 +76,9 @@ impl Agent {
             effort: Effort::Off,
             show_thinking: false,
             supported_efforts: Vec::new(),
+            sampling_temp: None,
+            sampling_top_p: None,
+            sampling_top_k: None,
             streaming: false,
             count_endpoint: true,
             history: vec![json!({"role": "system", "content": system})],
@@ -80,6 +87,7 @@ impl Agent {
             accept_edits: false,
             bypass_permissions: false,
             server_pid: None,
+            known_history_len: 0,
             last_input_tokens: None,
             last_output_tokens: None,
             last_tok_per_sec: None,
@@ -181,6 +189,21 @@ impl Agent {
         self.supported_efforts = supported;
     }
 
+    pub fn set_sampling(&mut self, temp: Option<f64>, top_p: Option<f64>, top_k: Option<u64>) {
+        self.sampling_temp = temp;
+        self.sampling_top_p = top_p;
+        self.sampling_top_k = top_k;
+    }
+
+    pub fn set_context(&mut self, context: usize) {
+        if context >= 1024 {
+            self.context = context;
+            if self.max_tokens >= self.context {
+                self.max_tokens = (self.context / 2).max(1);
+            }
+        }
+    }
+
     pub fn set_streaming(&mut self, enabled: bool) {
         self.streaming = enabled;
     }
@@ -190,18 +213,39 @@ impl Agent {
     }
 
     pub fn effective_max_tokens(&self) -> usize {
-        let cap = self.context / 2;
+        let cap = (self.context / 2).max(1);
         match self.effort {
-            Effort::High => self.max_tokens.max(4096).min(cap),
-            Effort::Medium => self.max_tokens.max(3072).min(cap),
-            Effort::Low => self.max_tokens.max(2048).min(cap),
-            Effort::Off => self.max_tokens,
+            Effort::High => self.max_tokens.max(6144).min(cap),
+            Effort::Medium => self.max_tokens.max(4096).min(cap),
+            Effort::Low => self.max_tokens.max(2560).min(cap),
+            Effort::Off => self.max_tokens.min(cap),
         }
     }
 
+    fn reasoning_budget(&self, max_tokens: usize) -> Option<usize> {
+        let target = match self.effort {
+            Effort::Off => return None,
+            Effort::Low => 768,
+            Effort::Medium => 2048,
+            Effort::High => 4096,
+        };
+        let safe_cap = max_tokens.saturating_sub(512).min((max_tokens * 2) / 3);
+        (safe_cap >= 128).then_some(target.min(safe_cap))
+    }
+
+    pub fn system_overhead_tokens(&self) -> usize {
+        (self.history[0].to_string().len() + self.tools.to_string().len()) / 3 + 192
+    }
+
     pub fn estimated_tokens(&self) -> usize {
-        if let Some(n) = self.last_input_tokens {
-            return n;
+        if let Some(base) = self.last_input_tokens
+            && self.known_history_len <= self.history.len()
+        {
+            let delta: usize = self.history[self.known_history_len..]
+                .iter()
+                .map(|m| m.to_string().len() / 3 + 8)
+                .sum();
+            return base + delta;
         }
         (self
             .history
@@ -215,6 +259,7 @@ impl Agent {
 
     pub fn reset(&mut self) {
         self.history.truncate(1);
+        self.known_history_len = 0;
         self.last_input_tokens = None;
         self.last_output_tokens = None;
     }
@@ -269,7 +314,9 @@ impl Agent {
             pending.is_empty(),
             "session ends with an unanswered tool call"
         );
+        self.known_history_len = 0;
         self.last_input_tokens = None;
+        self.last_output_tokens = None;
         self.history = history;
         Ok(())
     }
@@ -292,11 +339,33 @@ impl Agent {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn turn(
         &mut self,
         root: &Path,
         prompt: &str,
         approval: &mut dyn FnMut(&str) -> bool,
+        checkpoint: &mut dyn FnMut(&[Value]) -> Result<()>,
+    ) -> Result<String> {
+        self.turn_interactive(
+            root,
+            prompt,
+            &mut |preview| {
+                if approval(preview) {
+                    Approval::AllowOnce
+                } else {
+                    Approval::Decline
+                }
+            },
+            checkpoint,
+        )
+    }
+
+    pub fn turn_interactive(
+        &mut self,
+        root: &Path,
+        prompt: &str,
+        approval: &mut dyn FnMut(&str) -> Approval,
         checkpoint: &mut dyn FnMut(&[Value]) -> Result<()>,
     ) -> Result<String> {
         ensure!(!prompt.trim().is_empty(), "the prompt is empty");
@@ -321,6 +390,11 @@ impl Agent {
         ensure!(!question.trim().is_empty(), "Usage: /btw <question>");
         self.resolve_model()?;
         let saved_tools = std::mem::replace(&mut self.tools, json!([]));
+        let saved_tokens = (
+            self.last_input_tokens,
+            self.last_output_tokens,
+            self.known_history_len,
+        );
         self.history.push(json!({
             "role": "user",
             "content": format!("Quick side question (answer concisely without tools): {question}")
@@ -347,6 +421,9 @@ impl Agent {
         })();
         self.history.pop();
         self.tools = saved_tools;
+        self.last_input_tokens = saved_tokens.0;
+        self.last_output_tokens = saved_tokens.1;
+        self.known_history_len = saved_tokens.2;
         result
     }
 
@@ -379,7 +456,7 @@ impl Agent {
     fn run_steps(
         &mut self,
         root: &Path,
-        approval: &mut dyn FnMut(&str) -> bool,
+        approval: &mut dyn FnMut(&str) -> Approval,
         checkpoint: &mut dyn FnMut(&[Value]) -> Result<()>,
     ) -> Result<String> {
         for _step in 1..=self.max_steps {
@@ -449,6 +526,10 @@ impl Agent {
                     "server returned raw tool markup; check the backend's Jinja template and tool parser"
                 );
                 self.history.push(assistant);
+                if let (Some(inp), Some(out)) = (self.last_input_tokens, self.last_output_tokens) {
+                    self.last_input_tokens = Some(inp + out);
+                    self.known_history_len = self.history.len();
+                }
                 return Ok(content.to_owned());
             }
             let calls = normalize_calls(calls, self.history.len())?;
@@ -477,8 +558,11 @@ impl Agent {
                     if self.streaming {
                         print_tool_header(name, args_ref);
                     }
-                    call.arguments.and_then(|args| {
-                        if self.bypass_permissions || (self.accept_edits && name == "write_file") {
+                    let mut promoted_accept = false;
+                    let res = call.arguments.and_then(|args| {
+                        if self.bypass_permissions
+                            || (self.accept_edits && matches!(name, "write_file" | "edit_file"))
+                        {
                             tools::execute(root, name, &args, &mut |review| {
                                 if self.streaming {
                                     terminal::print_colored_diff(review);
@@ -486,9 +570,20 @@ impl Agent {
                                 true
                             })
                         } else {
-                            tools::execute(root, name, &args, approval)
+                            tools::execute(root, name, &args, &mut |review| match approval(review) {
+                                Approval::AllowOnce => true,
+                                Approval::AcceptEdits => {
+                                    promoted_accept = true;
+                                    true
+                                }
+                                Approval::Decline => false,
+                            })
                         }
-                    })
+                    });
+                    if promoted_accept {
+                        self.accept_edits = true;
+                    }
+                    res
                 };
                 let content = match result {
                     Ok(text) => {
@@ -521,6 +616,16 @@ impl Agent {
     }
 
     pub fn summary(&mut self, focus: &str) -> Result<String> {
+        self.resolve_model()?;
+        let saved_tokens = (
+            self.last_input_tokens,
+            self.last_output_tokens,
+            self.known_history_len,
+        );
+        let saved_effort = self.effort;
+        if self.effort.thinking_enabled() {
+            self.effort = Effort::Low;
+        }
         self.history.push(json!({"role":"user","content":format!("Summarize this coding session for continuation. Include the user's goal, concrete file changes, checks and unfinished work. Additional focus: {focus}")}));
         let tools = std::mem::replace(&mut self.tools, json!([]));
         let streaming = std::mem::replace(&mut self.streaming, false);
@@ -551,7 +656,11 @@ impl Agent {
         })();
         self.tools = tools;
         self.streaming = streaming;
+        self.effort = saved_effort;
         self.history.pop();
+        self.last_input_tokens = saved_tokens.0;
+        self.last_output_tokens = saved_tokens.1;
+        self.known_history_len = saved_tokens.2;
         response
     }
 
@@ -562,6 +671,17 @@ impl Agent {
         if let Some(level) = self.effort.template_value(&self.supported_efforts) {
             chat_template_kwargs["reasoning_effort"] = json!(level);
         }
+        let temp = if thinking {
+            self.sampling_temp.unwrap_or(1.0)
+        } else {
+            self.sampling_temp.map(|t| t.min(0.6)).unwrap_or(0.6)
+        };
+        let top_p = if thinking {
+            self.sampling_top_p.unwrap_or(0.95)
+        } else {
+            self.sampling_top_p.map(|p| p.min(0.90)).unwrap_or(0.90)
+        };
+        let top_k = self.sampling_top_k.unwrap_or(20);
 
         // Keep the full transcript for resuming. Only the view sent to the model is compacted.
         let mut body = json!({
@@ -572,15 +692,20 @@ impl Agent {
             "max_tokens": max_tokens,
             "stream": self.streaming,
             "stream_options": {"include_usage": true},
-            "temperature": if thinking { 1.0 } else { 0.7 },
-            "top_p": if thinking { 0.95 } else { 0.80 },
-            "top_k": 20,
+            "temperature": temp,
+            "top_p": top_p,
+            "top_k": top_k,
             "min_p": 0.0,
-            "presence_penalty": if thinking { 0.0 } else { 1.5 },
+            "presence_penalty": 0.0,
             "repeat_penalty": 1.0,
             "cache_prompt": true,
             "chat_template_kwargs": chat_template_kwargs
         });
+        if let Some(budget) = self.reasoning_budget(max_tokens) {
+            body["reasoning_budget_tokens"] = json!(budget);
+            body["reasoning_budget_message"] =
+                json!("\nI should conclude thinking now and provide the final answer.\n");
+        }
         if self.tools.as_array().is_some_and(Vec::is_empty) {
             body.as_object_mut().unwrap().remove("tools");
             body.as_object_mut().unwrap().remove("tool_choice");
@@ -590,6 +715,7 @@ impl Agent {
         loop {
             let input_tokens = self.input_tokens(&body, &url)?;
             self.last_input_tokens = Some(input_tokens);
+            self.known_history_len = self.history.len();
             if input_tokens <= self.context - max_tokens {
                 let spinner = if self.streaming {
                     Some(Spinner::start(if thinking {
@@ -926,7 +1052,7 @@ impl StreamMessage {
             return Ok(());
         }
         self.stop_spinner();
-        if !self.reasoning.is_empty() {
+        if !self.reasoning.trim().is_empty() {
             if self.show_thinking {
                 if self.thinking_header_shown {
                     if self.needs_newline {
@@ -978,6 +1104,22 @@ impl StreamMessage {
     }
 
     fn feed_content(&mut self, chunk: &str, final_flush: bool, output: &mut impl Write) -> Result<()> {
+        // Only treat inline <think> tags as reasoning when they open before any answer text or
+        // structured reasoning_content has been emitted; later occurrences are literal answer text.
+        let allow_inline_think =
+            self.in_inline_think || (self.content.trim().is_empty() && self.reasoning.is_empty());
+        if !allow_inline_think {
+            if !self.inline_tag_buf.is_empty() {
+                let pending = std::mem::take(&mut self.inline_tag_buf);
+                self.content.push_str(&pending);
+                self.emit_answer(&pending, output)?;
+            }
+            if !chunk.is_empty() {
+                self.content.push_str(chunk);
+                self.emit_answer(chunk, output)?;
+            }
+            return Ok(());
+        }
         self.inline_tag_buf.push_str(chunk);
         loop {
             let marker = if self.in_inline_think {
@@ -991,9 +1133,27 @@ impl StreamMessage {
                 if self.in_inline_think {
                     self.emit_thinking(&before, output)?;
                     self.in_inline_think = false;
+                    // Flush remaining buffered content directly now that inline thinking ended.
+                    let rest = std::mem::take(&mut self.inline_tag_buf);
+                    if !rest.is_empty() {
+                        self.content.push_str(&rest);
+                        self.emit_answer(&rest, output)?;
+                    }
+                    break;
                 } else {
-                    self.content.push_str(&before);
-                    self.emit_answer(&before, output)?;
+                    if !before.trim().is_empty() {
+                        // Answer text already precedes <think>, so <think> is literal text.
+                        self.content.push_str(&before);
+                        self.content.push_str(marker);
+                        self.emit_answer(&before, output)?;
+                        self.emit_answer(marker, output)?;
+                        let rest = std::mem::take(&mut self.inline_tag_buf);
+                        if !rest.is_empty() {
+                            self.content.push_str(&rest);
+                            self.emit_answer(&rest, output)?;
+                        }
+                        break;
+                    }
                     self.in_inline_think = true;
                 }
                 continue;

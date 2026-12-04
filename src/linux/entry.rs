@@ -91,7 +91,9 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         cfg.display(),
         data_dir()?.display()
     );
-    println!("Model      {}", s.model_name());
+    let active_model = ModelInfo::inspect(&s.model_file)
+        .unwrap_or_else(|_| ModelInfo::fallback(&s.model_file));
+    println!("Model      {} ({})", active_model.name, active_model.quant.label);
     let mut ready = true;
     for (label, path) in [("Runtime", &s.server_binary), ("Weights", &s.model_file)] {
         match fs::metadata(path) {
@@ -144,9 +146,9 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         );
         let list = String::from_utf8_lossy(&devices.stdout);
         println!("{}", printable(list.trim()));
-        if s.gpu_layers > 0 && !list.contains("CUDA") {
+        if (s.auto_fit_gpu || s.gpu_layers > 0) && !list.contains("CUDA") {
             eprintln!(
-                "This profile requests GPU layers, but the runtime could not see a CUDA device."
+                "This profile requests GPU offload, but the runtime could not see a CUDA device."
             );
             ready = false;
         }
@@ -178,7 +180,7 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
     );
     ensure!(
         ready,
-        "Install the runtime and model using the project README"
+        "Install the runtime and model using docs/linux.md"
     );
     Ok(())
 }
@@ -212,12 +214,25 @@ impl Chat {
             .estimate_tok_s(&self.model, &self.settings, &self.active_kv_cache())
     }
 
-    fn context_pct(&self) -> usize {
-        let used = self.agent.estimated_tokens();
-        ((used as f64 / self.settings.context.max(1) as f64) * 100.0).round() as usize
+    fn effective_context(&self) -> usize {
+        self.settings.context.min(self.model.context_length as usize)
     }
 
-    fn prompt_state(&self) -> PromptState {
+    fn context_pct(&self) -> usize {
+        let used = self.agent.estimated_tokens();
+        ((used as f64 / self.effective_context().max(1) as f64) * 100.0).round() as usize
+    }
+
+    fn refresh_backend(&mut self) {
+        if let Some(server) = self.backend.as_mut()
+            && !server.alive().unwrap_or(false)
+        {
+            self.backend.take();
+        }
+    }
+
+    fn prompt_state(&mut self) -> PromptState {
+        self.refresh_backend();
         let speed_part = match self.agent.last_tok_per_sec {
             Some(real) => format!("{real:.1} tok/s"),
             None => format!("~{:.1} tok/s", self.estimated_tok_s()),
@@ -229,20 +244,34 @@ impl Chat {
             effort_badge: format!("effort: {} ({speed_part})", self.effort.label()),
             show_thinking: self.show_thinking,
             context_badge: format!("{}% ctx", self.context_pct()),
-            server_ready: self.backend.as_ref().map(Backend::ready_flag),
+            server_state: self.backend.as_ref().map(Backend::state_flag),
             notice: self.notice.clone(),
         }
     }
 
-    fn persist_preferences(&mut self) {
+    fn persist_effort(&mut self) {
         self.settings.effort = Some(self.effort);
         self.settings.thinking = self.effort.thinking_enabled();
-        self.settings.show_thinking = self.show_thinking;
         if let Err(e) = self.settings.save(&self.config_path) {
             eprintln!(
                 "  {} {}",
                 yellow("!"),
-                muted(&format!("Could not save preferences: {e}"))
+                muted(&format!("Could not save effort preference: {e}"))
+            );
+        }
+    }
+
+    fn persist_show_thinking(&mut self, also_effort: bool) {
+        self.settings.show_thinking = self.show_thinking;
+        if also_effort {
+            self.settings.effort = Some(self.effort);
+            self.settings.thinking = self.effort.thinking_enabled();
+        }
+        if let Err(e) = self.settings.save(&self.config_path) {
+            eprintln!(
+                "  {} {}",
+                yellow("!"),
+                muted(&format!("Could not save thinking display preference: {e}"))
             );
         }
     }
@@ -306,6 +335,12 @@ impl Chat {
         self.agent.set_instructions(prompt);
         self.agent
             .set_supported_efforts(self.model.supported_efforts.clone());
+        self.agent.set_sampling(
+            self.model.sampling_temp,
+            self.model.sampling_top_p,
+            self.model.sampling_top_k,
+        );
+        self.agent.set_context(self.effective_context());
         let kv = self.active_kv_cache();
         if self
             .backend
@@ -321,16 +356,16 @@ impl Chat {
         let discovered = models::discover(&self.settings);
         let prev_model = self.model.path.clone();
         let prev_kv = self.active_kv_cache();
+        let had_backend = self.backend.is_some();
 
         if let Some(target) = models::model_for_effort(next, &self.model, &discovered, &self.settings)
         {
             self.switch_model(target.clone())?;
         }
         self.effort = next;
-        self.persist_preferences();
+        self.persist_effort();
         let new_kv = self.active_kv_cache();
-        let needs_reload = self.backend.is_some()
-            && (self.model.path != prev_model || new_kv != prev_kv);
+        let needs_reload = had_backend && (self.model.path != prev_model || new_kv != prev_kv);
         if needs_reload {
             self.backend.take();
             if terminal::interactive() {
@@ -396,7 +431,7 @@ impl Chat {
             self.effort = Effort::Low;
             auto_enabled = true;
         }
-        self.persist_preferences();
+        self.persist_show_thinking(auto_enabled);
         if next {
             let extra = if auto_enabled {
                 " · enabled effort: low so reasoning is generated"
@@ -432,24 +467,25 @@ impl Chat {
             .set_supported_efforts(self.model.supported_efforts.clone());
         self.agent.set_streaming(stream);
 
-        let result = self.agent.turn(
+        let result = self.agent.turn_interactive(
             &self.root,
             prompt,
             &mut |preview| {
                 let (head, body) = split_approval_preview(preview);
-                let offer_accept = !locked && mode == Mode::Default && head.starts_with("Create ");
-                match terminal::approve_action(head, body, mode != Mode::Plan, offer_accept) {
-                    Approval::AllowOnce => true,
-                    Approval::AcceptEdits => {
-                        mode = Mode::AcceptEdits;
-                        true
-                    }
-                    Approval::Decline => false,
+                let offer_accept = !locked
+                    && mode == Mode::Default
+                    && (head.starts_with("Create ") || head.starts_with("Edit "));
+                let decision =
+                    terminal::approve_action(head, body, mode != Mode::Plan, offer_accept);
+                if decision == Approval::AcceptEdits {
+                    mode = Mode::AcceptEdits;
                 }
+                decision
             },
             &mut |messages| self.session.save(messages),
         );
         self.mode = mode;
+        self.refresh_backend();
         self.session.save(self.agent.messages())?;
         let answer = result?;
 
@@ -472,7 +508,7 @@ impl Chat {
                 "  {}",
                 muted(&format!(
                     "{speed} · {ctx_used} / {} ctx ({pct}%) · {} · effort: {}",
-                    self.settings.context,
+                    self.effective_context(),
                     self.model.quant.label,
                     self.effort.label()
                 ))
@@ -612,21 +648,36 @@ impl Chat {
             models::model_for_effort(Effort::High, &self.model, &discovered, &self.settings)
                 .unwrap_or(&self.model);
 
-        let low_est = self.hw.estimate_tok_s(low_model, &self.settings, "q4_0");
-        let med_est = self.hw.estimate_tok_s(med_model, &self.settings, "q8_0");
-        let high_est = self.hw.estimate_tok_s(high_model, &self.settings, "q8_0");
+        let low_kv = self
+            .settings
+            .kv_cache_type
+            .as_deref()
+            .unwrap_or_else(|| Effort::Low.kv_cache_type());
+        let med_kv = self
+            .settings
+            .kv_cache_type
+            .as_deref()
+            .unwrap_or_else(|| Effort::Medium.kv_cache_type());
+        let high_kv = self
+            .settings
+            .kv_cache_type
+            .as_deref()
+            .unwrap_or_else(|| Effort::High.kv_cache_type());
+        let low_est = self.hw.estimate_tok_s(low_model, &self.settings, low_kv);
+        let med_est = self.hw.estimate_tok_s(med_model, &self.settings, med_kv);
+        let high_est = self.hw.estimate_tok_s(high_model, &self.settings, high_kv);
         let q8_hyp = self
             .hw
-            .estimate_quant_tok_s(&self.model, 8.5, &self.settings, "q8_0");
+            .estimate_quant_tok_s(&self.model, 8.5, &self.settings, high_kv);
 
         let high_detail = if high_model.quant.tier == models::QuantTier::High {
             format!(
-                "Deep thinking · high quant ({} weights + q8_0 KV)",
+                "Deep thinking · high quant ({} weights + {high_kv} KV)",
                 high_model.quant.label
             )
         } else {
             format!(
-                "Deep thinking · q8_0 KV on {} (Q8_0 weights ~{q8_hyp:.1} tok/s if built)",
+                "Deep thinking · {high_kv} KV on {} (Q8_0 weights ~{q8_hyp:.1} tok/s if built)",
                 high_model.quant.label
             )
         };
@@ -636,7 +687,7 @@ impl Chat {
             PickerOption {
                 label: "low".into(),
                 detail: format!(
-                    "Brief thinking · lower quant ({} weights + q4_0 KV)",
+                    "Brief thinking · fast quant ({} weights + {low_kv} KV)",
                     low_model.quant.label
                 ),
                 badge: format!("~{low_est:.1} tok/s est."),
@@ -649,7 +700,7 @@ impl Chat {
             PickerOption {
                 label: "medium".into(),
                 detail: format!(
-                    "Balanced thinking · {} weights + q8_0 KV",
+                    "Balanced thinking · {} weights + {med_kv} KV",
                     med_model.quant.label
                 ),
                 badge: format!("~{med_est:.1} tok/s est."),
@@ -657,7 +708,7 @@ impl Chat {
             PickerOption {
                 label: "off".into(),
                 detail: format!(
-                    "Direct answers (no thinking) · {} + q4_0 KV",
+                    "Direct answers (no thinking) · {} + {low_kv} KV",
                     low_model.quant.label
                 ),
                 badge: format!("~{low_est:.1} tok/s est."),
@@ -694,7 +745,7 @@ impl Chat {
                 },
                 PickerOption {
                     label: "acceptEdits".into(),
-                    detail: "Auto-allow new files; confirm edits to existing files & shell".into(),
+                    detail: "Auto-apply file creations & edits (with diff + /rewind); confirm shell".into(),
                     badge: String::new(),
                 },
                 PickerOption {
@@ -743,12 +794,12 @@ impl Chat {
     }
 
     fn cmd_context(&self) {
-        let total = self.settings.context;
+        let total = self.effective_context();
         let reserve = self.agent.effective_max_tokens();
         let used = self.agent.estimated_tokens();
         let measured = self.agent.last_input_tokens.is_some();
         let pct = ((used as f64 / total.max(1) as f64) * 100.0).clamp(0.0, 100.0);
-        let sys_est = (self.agent.messages()[0].to_string().len() / 3) + 450;
+        let sys_est = self.agent.system_overhead_tokens();
         let conv_est = used.saturating_sub(sys_est);
         let free = total.saturating_sub(used + reserve);
 
@@ -782,7 +833,8 @@ impl Chat {
         println!("     Free headroom    {} tokens", free);
     }
 
-    fn cmd_status(&self) {
+    fn cmd_status(&mut self) {
+        self.refresh_backend();
         let kv = self.active_kv_cache();
         let est = self.estimated_tok_s();
         let speed = match self.agent.last_tok_per_sec {
@@ -798,13 +850,23 @@ impl Chat {
             ),
             None => "idle (starts on next request)".to_owned(),
         };
+        let field = |name: &str| muted(&format!("{name:<16}"));
         println!("{} {}", accent("●"), bold("Luma status"));
-        println!("  {:<16} {} ({:.1} GiB)", muted("Model"), self.model.name, self.model.size_gib());
-        println!("  {:<16} {} · KV cache: {kv}", muted("Quantization"), self.model.quant.label);
-        println!("  {:<16} {}", muted("Weights"), self.model.path.display());
         println!(
-            "  {:<16} {} · display: {}",
-            muted("Thinking"),
+            "  {} {} ({:.1} GiB)",
+            field("Model"),
+            self.model.name,
+            self.model.size_gib()
+        );
+        println!(
+            "  {} {} · KV cache: {kv}",
+            field("Quantization"),
+            self.model.quant.label
+        );
+        println!("  {} {}", field("Weights"), self.model.path.display());
+        println!(
+            "  {} {} · display: {}",
+            field("Thinking"),
             self.effort.label(),
             if self.show_thinking {
                 "show process"
@@ -812,24 +874,24 @@ impl Chat {
                 "compact \"Thinking…\""
             }
         );
-        println!("  {:<16} {speed}", muted("Speed"));
+        println!("  {} {speed}", field("Speed"));
         println!(
-            "  {:<16} {} ({}% of {} tokens)",
-            muted("Context"),
+            "  {} {} ({}% of {} tokens)",
+            field("Context"),
             self.agent.estimated_tokens(),
             self.context_pct(),
-            self.settings.context
+            self.effective_context()
         );
         let mode_str = if self.mode == Mode::BypassPermissions {
             red("⚠ bypass permissions (session only)")
         } else {
             self.mode.label().to_owned()
         };
-        println!("  {:<16} {mode_str}", muted("Mode"));
-        println!("  {:<16} {server_state}", muted("Server"));
-        println!("  {:<16} {}", muted("Session"), self.session.id());
-        println!("  {:<16} {}", muted("Workspace"), self.root.display());
-        println!("  {:<16} {}", muted("Settings"), self.config_path.display());
+        println!("  {} {mode_str}", field("Mode"));
+        println!("  {} {server_state}", field("Server"));
+        println!("  {} {}", field("Session"), self.session.id());
+        println!("  {} {}", field("Workspace"), self.root.display());
+        println!("  {} {}", field("Settings"), self.config_path.display());
     }
 
     fn cmd_cost(&self) {
@@ -847,12 +909,18 @@ impl Chat {
                     / self.agent.speed_samples.len() as f64,
             )
         };
+        let field = |name: &str| muted(&format!("{name:<18}"));
         println!("{} {}", accent("●"), bold("Session usage (100% local)"));
-        println!("  {:<18} $0.00 (local llama.cpp)", muted("API cost"));
-        println!("  {:<18} {} turns · {} tool calls", muted("Activity"), turns, self.agent.total_tool_calls);
+        println!("  {} $0.00 (local llama.cpp)", field("API cost"));
         println!(
-            "  {:<18} {} input · {} output",
-            muted("Session tokens"),
+            "  {} {} turns · {} tool calls",
+            field("Activity"),
+            turns,
+            self.agent.total_tool_calls
+        );
+        println!(
+            "  {} {} input · {} output",
+            field("Session tokens"),
             self.agent.total_prompt_tokens,
             self.agent.total_completion_tokens
         );
@@ -865,15 +933,15 @@ impl Chat {
                     .copied()
                     .fold(0.0_f64, f64::max);
                 println!(
-                    "  {:<18} {avg:.1} tok/s avg · {peak:.1} tok/s peak (~{:.1} tok/s est.)",
-                    muted("Throughput"),
+                    "  {} {avg:.1} tok/s avg · {peak:.1} tok/s peak (~{:.1} tok/s est.)",
+                    field("Throughput"),
                     self.estimated_tok_s()
                 );
             }
             None => {
                 println!(
-                    "  {:<18} ~{:.1} tok/s est. ({} · {} KV)",
-                    muted("Throughput"),
+                    "  {} ~{:.1} tok/s est. ({} · {} KV)",
+                    field("Throughput"),
                     self.estimated_tok_s(),
                     self.model.quant.label,
                     self.active_kv_cache()
@@ -1036,7 +1104,9 @@ impl Chat {
         self.agent
             .set_supported_efforts(self.model.supported_efforts.clone());
         self.agent.set_streaming(true);
-        let _ = self.agent.btw(question)?;
+        let res = self.agent.btw(question);
+        self.refresh_backend();
+        let _ = res?;
         println!(
             "  {}",
             muted("(side answer — not added to conversation history)")
@@ -1053,7 +1123,9 @@ impl Chat {
             }
             if arg == "list" || !terminal::interactive() {
                 for (i, id) in ids.iter().take(30).enumerate() {
-                    println!("  {:>2}  {}  {}", i + 1, muted(id), Session::title(&self.root, id)?);
+                    let title = Session::title(&self.root, id)
+                        .unwrap_or_else(|_| "(unreadable session)".to_owned());
+                    println!("  {:>2}  {}  {}", i + 1, muted(id), title);
                 }
                 println!("  {}", muted("Use /resume ID or /resume NUMBER."));
                 return Ok(());
@@ -1388,6 +1460,7 @@ impl Chat {
                 let sp = terminal::Spinner::start("Compacting conversation…");
                 let summary_res = self.agent.summary(arg);
                 sp.clear();
+                self.refresh_backend();
                 let summary = summary_res?;
                 let old = self.session.id().to_owned();
                 self.session.save(self.agent.messages())?;
@@ -1481,6 +1554,7 @@ impl Chat {
                     terminal::print_colored_diff(&String::from_utf8_lossy(&out.stdout));
                 }
             }
+            "/diff" => bail!("Usage: /diff [git]"),
             _ => bail!("Unknown command {cmd}. Type / to browse commands or /help."),
         }
         Ok(true)
@@ -1556,8 +1630,10 @@ fn run() -> Result<()> {
     let show_thinking = cli.show_thinking || s.show_thinking;
 
     let prompt = system_prompt(&root, &model.name, &model.path)?;
-    let mut agent = Agent::disconnected(&prompt, s.context, s.max_tokens, s.max_steps)?;
+    let effective_ctx = s.context.min(model.context_length as usize);
+    let mut agent = Agent::disconnected(&prompt, effective_ctx, s.max_tokens, s.max_steps)?;
     agent.set_supported_efforts(model.supported_efforts.clone());
+    agent.set_sampling(model.sampling_temp, model.sampling_top_p, model.sampling_top_k);
     if !saved.is_empty() {
         agent.restore(saved)?;
     }

@@ -24,67 +24,7 @@ fn integer(v: &Value, k: &str, default: usize, min: usize, max: usize) -> Result
     Ok(n.clamp(min, max))
 }
 fn excluded(name: &str) -> bool {
-    let n = name.to_lowercase();
-    let suffix = n.rsplit_once('.').map_or("", |(_, ext)| ext);
-    matches!(
-        n.as_str(),
-        ".git"
-            | ".hg"
-            | ".svn"
-            | ".venv"
-            | "venv"
-            | "node_modules"
-            | "__pycache__"
-            | ".mypy_cache"
-            | ".pytest_cache"
-            | ".ruff_cache"
-            | ".next"
-            | ".nuxt"
-            | "target"
-            | "dist"
-            | "build"
-            | ".idea"
-            | ".vscode"
-            | ".local_assistant"
-            | ".ssh"
-            | "id_rsa"
-            | "id_ed25519"
-            | "known_hosts"
-    ) || n.starts_with(".env")
-        || ["password", "secret", "credential"]
-            .iter()
-            .any(|word| n.contains(word))
-        || matches!(
-            suffix,
-            "pem"
-                | "key"
-                | "pfx"
-                | "p12"
-                | "keystore"
-                | "gguf"
-                | "safetensors"
-                | "pt"
-                | "pth"
-                | "bin"
-                | "onnx"
-                | "sqlite"
-                | "sqlite3"
-                | "db"
-                | "dll"
-                | "exe"
-                | "pyd"
-                | "pyc"
-                | "zip"
-                | "7z"
-                | "pdf"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "webp"
-                | "mp4"
-                | "mp3"
-                | "wav"
-        )
+    crate::policy::is_excluded_path_component(name)
 }
 fn read_into(path: &Path, buf: &mut Vec<u8>) -> Result<()> {
     buf.clear();
@@ -462,7 +402,9 @@ impl Workspace {
             "Diff too large to review. Use a smaller change."
         );
         println!("\n{}  {}\n{}", name, safe(rel), safe(&diff));
-        if mode == Mode::Ask && !crate::ui::confirm("Apply this change?")? {
+        if (mode == Mode::Ask || (mode == Mode::Edit && name == "delete_file"))
+            && !crate::ui::confirm("Apply this change?")?
+        {
             bail!("User declined the change");
         }
         self.path(rel)?;

@@ -1,5 +1,5 @@
 param(
-    [string]$Tag = 'b11748',
+    [string]$Tag = 'b12927',
     [ValidateSet('cuda-13','cuda-12','vulkan','cpu')][string]$Backend = 'cuda-13',
     [switch]$Force, [switch]$DryRun
 )

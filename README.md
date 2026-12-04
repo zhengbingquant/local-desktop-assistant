@@ -1,121 +1,211 @@
-# Luma
+# Luma 0.2 — Local-First Coding Agent & Quantized Inference Harness
 
-![Luma’s cyan LOCALAI terminal wordmark and active model](docs/welcome.png)
+[Technical Paper](docs/paper.md) | [Hugging Face Weights](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF) | [Linux Guide](docs/linux.md) | [Agent Harness](docs/agent-harness.md) | [Model Setup](docs/model-setup.md)
 
-Luma is a local Rust coding assistant. Start it with `luma` in a project directory to inspect code, review changes, and run commands with your approval.
+![Luma 0.2 end-to-end architecture, hybrid 65-block runtime, and 20-task verified scores](docs/luma-architecture.png)
 
-| Platform | Getting started |
-| --- | --- |
-| Linux | [Install from the original Qwen weights, configure permissions, and use the terminal](docs/linux.md). Run `luma doctor` to inspect the installed model and GPU profile. |
-| Windows | Follow the setup below. Launch with `luma` or `Start Assistant.bat`. |
+**A native Rust local coding agent engineered for hybrid Gated DeltaNet reasoning models (`Qwen3.8-27B`) on consumer 6 GB GPUs — zero cloud telemetry, zero Ollama dependency, and verifiable BF16-anchored weight quantization.**
 
-## Luma for Windows
+| Metric (Ryzen 5 7640HS · 30 GB RAM · RTX 4050 6 GB) | Before (`v0.1` naive `Q4_K_M`) | After Default (`Q4_K_M-imatrix`, `low`) | After Escalated (`Q6_K-imatrix`, `high`) | Net Gain |
+| :--- | ---: | ---: | ---: | ---: |
+| **Mean KL-Divergence vs. 51 GiB BF16** *(held-out)* | `0.02903` | **`0.01200`** | **`0.00187`** | **−58.7% / −93.5%** |
+| **99th-Percentile KL-Divergence vs. BF16** | `0.43628` | **`0.16720`** | **`0.02305`** | **−61.7% / −94.7%** |
+| **Token Probability Error (RMS Δp vs. BF16)** | `5.94%` | **`3.56%`** | **`1.45%`** | **−40.1% / −75.6%** |
+| **Same Top-1 Token Agreement vs. BF16** | `93.79%` | **`96.21%`** | **`97.45%`** | **+2.42 / +3.66 pp** |
+| **Held-Out Perplexity** *(24 chunks, 12,288 tok)* | `2.1832` | **`2.1696`** | **`2.1395`** | **−0.0136 / −0.0437** |
+| **20-Task Executable Agentic Benchmark** | `13/20 (65.0%)` | **`17/20 (85.0%)`** | **`3/3` remaining misses solved** | **+20.0 pp** *(0/20 truncations)* |
+| **5.5K-Token Long-Context Prefill** | `108.3 tok/s` | **`232.1 tok/s`** | `191.8 tok/s` | **2.14× faster** |
+| **Tool-Schema Prompt Prefill** *(~650 tok)* | `89.6 tok/s` | **`169.7 tok/s`** | `144.4 tok/s` | **1.89× faster** |
+| **Weight Footprint on Disk** | `15.84 GiB` | `17.24 GiB` | `21.61 GiB` | `+8.8%` default / `100%` local |
 
-A local coding agent for Windows, written in Rust. Luma streams answers from a GGUF model through llama.cpp, reads and edits project files, and runs PowerShell commands with the permissions you choose. Web research starts off. Your project, prompts, and saved conversations stay on your machine during local tasks.
+---
 
-## Build and launch
+## Why Luma 0.2?
 
-Install stable Rust with the Windows MSVC toolchain, Visual Studio C++ Build Tools, and the Windows SDK. Cargo builds the terminal application and bundles SQLite into its executable. The first build downloads the locked crate dependencies. [Rust installation](https://www.rust-lang.org/tools/install)
+Running a frontier-class 27B reasoning model locally on a 6 GB laptop GPU usually breaks in four predictable ways:
+
+1. **Naive 4-bit quantization corrupts recurrent state.** `Qwen3.8-27B` is a 65-block hybrid architecture (48 Gated DeltaNet linear-attention layers + 16 full-attention layers + 1 MTP speculative head). Standard `Q4_K_M` quantizes the 48 `ssm_beta_alpha` decay/step matrices (only `45.1 MiB` in BF16!) down to 4 bits, introducing `0.029` KL-divergence distortion against full BF16.
+2. **Unbounded chain-of-thought starves tool turns.** Without explicit `reasoning_budget_tokens` and `--no-reasoning-preserve`, reasoning models burn the entire `max_tokens` allocation inside `<think>` blocks (`0` code characters emitted) and bloat the 16K KV cache across multi-step tool loops.
+3. **CPU-spilled layers bottleneck prefill.** Splitting a 27B model across 6 GB VRAM and system DDR5 RAM stalls on PCIe weight transfers at `ubatch = 128` and drops prompt prefill to ~60–108 tok/s.
+4. **Local agent harnesses drift across platforms.** Divergent GGUF parsers, secret filters, and edit-approval policies create subtle security bugs and confusion between Linux and Windows.
+
+Luma 0.2 addresses all four with **surgical BF16-imatrix mixed-precision quantization**, **bounded effort-tiered routing**, **tuned `llama.cpp b12927` serving**, and a **unified cross-platform Rust core** (`src/gguf.rs` + `src/policy.rs`).
+
+---
+
+## Research & Benchmark Results
+
+All evaluations use strictly disjoint calibration and test corpora (`96` calibration files vs. `33` held-out test files, `0%` overlap) and an executable 20-task coding, debugging, math/VM tracing, Luma JSON tool-calling, and 5.5K-token retrieval suite. See [docs/paper.md](docs/paper.md) for the complete methodology, per-task matrix, and ablation tables.
+
+### 1. Quantization Fidelity vs. Full 51 GiB BF16
+
+![Figure 1: Weight Quantization Fidelity vs Full BF16](docs/benchmark-fidelity.png)
+
+- **BF16-calibrated importance matrix + surgical tensor protection** cuts KL-divergence by **58.7%** at `Q4_K_M-imatrix` (`5.42 bpw`, `+1.4 GiB`) and **93.5%** at `Q6_K-imatrix` (`6.79 bpw`, `21.6 GiB`).
+- Switching KV cache from `q4_0` to `q8_0` alone eliminates **8.6%** of KLD (`0.02903 → 0.02653`) at **zero GPU-layer cost** (`19` layers on RTX 4050 6 GB at `ub128`, because only 16 of 64 layers hold KV caches).
+
+### 2. End-to-End 20-Task Agentic Accuracy & Throughput
+
+![Figure 2: End-to-End 20-Task Agentic Benchmark and Throughput](docs/benchmark-accuracy-speed.png)
+
+- **Coding accuracy jumped from `40%` (2/5) to `100%` (5/5)** and **overall accuracy rose from `65%` (13/20) to `85%` (17/20)** in the default `effort = low` profile (`reasoning_budget_tokens = 768`, `0/20` truncations).
+- Escalating the 3 remaining misses (`bug_utf8_prefix`, `math_vm_trace`, `math_combinatorics`) to `/effort high` (`Q6_K-imatrix`, `xhigh`, budget `2048`) solved **3/3 (100%)**.
+- Raising micro-batch to `512` with `8` decode / `12` batch threads more than **doubled long-context prefill (`2.14×`)** and nearly **doubled tool-schema prefill (`1.89×`)**.
+
+### 3. Inside Qwen3.8-27B Surgical Mixed-Precision Quantization
+
+![Inside Qwen3.8-27B Surgical Mixed-Precision Quantization](docs/inside-deltanet-quant.png)
+
+- Keeping all `48× blk.*.ssm_beta_alpha.weight` matrices in **lossless BF16** adds only **32.6 MiB** over naive `Q4_K_M` (`0.2%` of the model) while protecting linear-attention state transitions across the full 16K window.
+- Protecting `attn_k`, `attn_v`, `output.weight`, and the MTP draft projection `nextn.eh_proj` in `Q8_0` preserves full-attention routing, final logit fidelity, and 3-token speculative acceptance (`80.5%–85.4%`).
+
+---
+
+## System Architecture
+
+Luma ships as a **single Rust crate (`luma`)** supporting **Linux and Windows** with shared GGUF metadata inspection (`src/gguf.rs`), shared workspace security policy (`src/policy.rs`), bounded reasoning budgets (`reasoning_budget_tokens` + `--no-reasoning-preserve`), and replaceable local `llama.cpp b12927` inference.
+
+### Cross-Platform Module Architecture
+
+| Layer | Shared Core | Linux (`src/linux/`) | Windows (`src/*.rs`) |
+| :--- | :--- | :--- | :--- |
+| **GGUF & Effort Routing** | `src/gguf.rs` (`QuantInfo`, `QuantTier`, shard skip, effort template mapping, bandwidth TPS model) | `src/linux/models.rs` (auto-pair `low`/`high` weights, hardware probe) | `src/model.rs` (auto-pair `low`/`high` weights, GPU-resident 7B vs. 27B tuning) |
+| **Security & File Policy** | `src/policy.rs` (`.env` / SSH / key / credential guards, ignored dirs, root `.gitignore`, binary filter) | `src/linux/tools.rs` (symlink/path-escape check, atomic rename + `create_new` fallback, `case_insensitive` search) | `src/workspace.rs` (junction/symlink check, no-clobber create, root `.gitignore`, 2 MiB text cap) |
+| **Inference Runtime** | `llama.cpp b12927` loopback server, `--offline --no-ui --no-agent --no-reasoning-preserve` | `src/linux/backend.rs` (async preload, 3-state live probe, `/proc` health, `--fit on --fit-target 400`) | `src/runtime.rs`, `src/process.rs` (lazy start, Windows Job Objects kill-on-close, `--fit on`) |
+| **Sessions & Recovery** | Local-only persistence (never uploaded) | `src/linux/session.rs`, `rewind.rs` (JSON sessions + SHA-256 inverse-edit `/rewind` + `/diff`) | `src/sessions.rs` (bundled SQLite `history.sqlite3` with atomic transactions + secure delete) |
+| **Web Research** | Off by default on both platforms | Disabled (100% offline local-first) | `src/web.rs` (explicit `/web auto`, DNS pinning, public HTTPS only) |
+
+---
+
+## Quickstart
+
+Once the Rust binary, `llama.cpp` runtime, and local GGUF weights are installed, **Luma runs 100% offline with zero network calls**.
+
+### Pre-Built Surgical IMatrix Weights (Hugging Face)
+
+Download our verified BF16-imatrix GGUF weights directly from **[`blue1ambient/Qwen3.8-27B-Luma-GGUF`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF)** (Apache-2.0, quantized from pinned `Qwen/Qwen3.8-27B` BF16), or rebuild locally from BF16 below:
+
+| Artifact | Size | Role | SHA-256 |
+| :--- | ---: | :--- | :--- |
+| [`Qwen3.8-27B-Q4_K_M-imatrix.gguf`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/blob/main/Qwen3.8-27B-Q4_K_M-imatrix.gguf) | `17.24 GiB` | Default fast/low tier (`−58.7%` KLD) | `e5180db10c94c2a2a23b6b97793383d6ba0517283a31e26fdf842c1bc0290c90` |
+| [`Qwen3.8-27B-Q6_K-imatrix.gguf`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/blob/main/Qwen3.8-27B-Q6_K-imatrix.gguf) | `21.61 GiB` | High-precision `/effort high` tier (`−93.5%` KLD) | `933a092ee730f989c35cf3631ee2bbd43be19476128572292cec106e40269892` |
+| [`Qwen3.8-27B.imatrix`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/blob/main/Qwen3.8-27B.imatrix) | `23 MiB` | 24-chunk BF16 importance matrix (400 tensors) | Included on Hugging Face |
+
+### Linux (NVIDIA CUDA · Direct Download or Local BF16 Rebuild)
+
+Prerequisites: NVIDIA driver, Rust (`rustup`), `curl`, and `git` (plus Python 3 + `uv` + ~130 GiB temporary disk only if rebuilding from BF16).
+
+```bash
+git clone https://github.com/zhengbingquant/local-desktop-assistant.git
+cd local-desktop-assistant
+
+# 1. Install pinned llama.cpp b12927 CUDA runtime
+bash scripts/runtime.sh install
+
+# 2a. Fastest: download verified imatrix GGUF(s) directly from Hugging Face
+mkdir -p ~/.local/share/luma/models
+curl -fL -o ~/.local/share/luma/models/Qwen3.8-27B-Q4_K_M-imatrix.gguf \
+  https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M-imatrix.gguf
+# Optional high-precision tier for /effort high:
+# curl -fL -o ~/.local/share/luma/models/Qwen3.8-27B-Q6_K-imatrix.gguf \
+#   https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/resolve/main/Qwen3.8-27B-Q6_K-imatrix.gguf
+
+# 2b. Or rebuild from verified Qwen/Qwen3.8-27B BF16 weights locally:
+# python3 scripts/download.py
+# bash scripts/runtime.sh convert Q4_K_M
+# bash scripts/runtime.sh convert Q6_K
+
+# 3. Build and install the luma binary
+source "$HOME/.cargo/env"
+cargo install --locked --path . --root "$HOME/.local"
+
+# 4. Inspect hardware, detected weights, and launch in any project
+luma doctor
+cd /path/to/your/project
+luma
+```
+
+> Full Linux setup, imatrix generation, and one-shot CLI flags: [docs/linux.md](docs/linux.md).
+
+### Windows (CUDA 13 / CUDA 12 / Vulkan / CPU)
+
+Prerequisites: Stable Rust (MSVC toolchain), Visual Studio C++ Build Tools, and Windows SDK. Cargo bundles SQLite directly into `luma.exe`.
 
 ```powershell
 git clone https://github.com/zhengbingquant/local-desktop-assistant.git
 cd local-desktop-assistant
 cargo build --release --locked
-```
 
-**Upgrading an existing checkout?** Build once after pulling, then restart Luma. Existing model files, runtime installations, command shims, and the SQLite chat database work with the Rust version (re-run `.\target\release\luma.exe install-command` to replace older PowerShell-based shims with direct `.cmd` launchers).
-
-For a fresh installation, run the setup commands from the checkout. The runtime installer defaults to CUDA 13. Choose `--backend vulkan` or `--backend cpu` for a machine without an NVIDIA GPU.
-
-```powershell
+# 1. Install pinned llama.cpp b12927 runtime (defaults to CUDA 13; or --backend vulkan / cpu)
 .\target\release\luma.exe install-runtime
-.\target\release\luma.exe download 7b
+
+# 2. Download SHA-256 verified weights from Hugging Face
+.\target\release\luma.exe download 27b       # Qwen3.8-27B-Q4_K_M-imatrix (17.24 GiB, default)
+.\target\release\luma.exe download 27b-q6    # Optional Q6_K-imatrix (21.61 GiB) for /effort high
+.\target\release\luma.exe download 7b        # Optional Qwen2.5-Coder-7B (4.36 GiB, GPU-resident)
+
+# 3. Install luma command shim on PATH
 .\target\release\luma.exe install-command
 
-# In a new terminal
-cd C:\path\to\project
+# 4. Launch in any project (or drag a folder onto Start Assistant.bat)
+cd C:\path\to\your\project
 luma
 ```
 
-You can also launch `.\target\release\luma.exe --workspace C:\path\to\project` directly, or drop a project folder onto **Start Assistant.bat**. The existing `scripts\*.ps1` entry points forward to the same executable. Once the runtime, weights and binary are installed, starting Luma requires no network access.
+> Legacy PowerShell wrappers (`scripts\*.ps1`) forward to the same Rust binary. Put additional GGUFs in `models\` (or `~/.local/share/luma/models/` on Linux) and switch live with `/model` or `/effort`.
 
-## Working in the terminal
+---
 
-Type `/` at the prompt to open the command palette. Keep typing to narrow the list, move with **↑ / ↓**, then press **Enter** to run a command. **Tab** completes it so you can add arguments. **Esc** dismisses the list. Model, mode and conversation pickers also support typing to filter.
+## Interactive Terminal, Permissions & Controls
 
-```text
-❯ /mo
- › /mode         Choose how the agent can act
-   /model        Select a local GGUF model
-─────────────────────────────────────────────────────────
- Ask  ·  Qwen2.5 Coder 7B  ·  8% context  ·  web off
-```
+![Luma cyan LOCALAI terminal wordmark and active model](docs/welcome.png)
 
-**Shift+Tab** cycles through Ask, Accept edits, and Plan while preserving your draft. The footer shows the active mode, model, context usage, and web setting. **Alt+Enter** inserts a line break. **Alt+V** pastes clipboard text as a single draft on Windows. **Ctrl+C** interrupts a generation or clears the current input. Press it at an empty prompt to exit.
+Type `/` at the prompt for the live filterable command palette, `@` for workspace file completion (Linux), or `!command` for direct confirmed shell commands. Press **Shift+Tab** to cycle safe modes without losing your draft.
 
-| Mode | Project reads | File changes | PowerShell |
-| --- | --- | --- | --- |
-| **Ask** (default) | Allowed | Show diff and ask | Show command and ask |
-| **Accept edits** (`/mode workspace`) | Allowed | Apply the displayed diff | Show command and ask |
-| **Plan** (`/plan`) | Allowed | Blocked | Blocked |
-| **Full access** (`/mode full`) | Allowed | Apply the displayed diff | Run the displayed command |
+### Unified Permission Modes (Linux & Windows)
 
-Full access is an explicit menu or command choice (or `--dangerously-skip-permissions` for a single session). File tools stay inside the workspace in every mode. PowerShell runs with the permissions and network access of your Windows account. Switching project folders restores Ask mode.
+| Mode | Shortcut / Command | Read Workspace | Edit & Create Files | Delete Files | Shell Command |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Ask** *(default)* | `Shift+Tab` / `/mode ask` | Allowed *(policy-filtered)* | Show colored diff & ask | Show & ask | Show command & ask |
+| **Accept edits** | `Shift+Tab` / `/mode acceptEdits` *(Win: `/mode workspace`)* | Allowed *(policy-filtered)* | Auto-apply + show diff | Show & ask | Show command & ask |
+| **Plan** *(read-only)* | `Shift+Tab` / `/plan` | Allowed *(policy-filtered)* | Blocked *(removed from schema)* | Blocked | Blocked |
+| **Full access** *(session-only)* | `/permissions bypassPermissions` *(Win: `/mode full`)* or `--dangerously-skip-permissions` | Allowed *(policy-filtered)* | Auto-apply + show diff | Auto-apply | Auto-run + show |
 
-### Resume a conversation
+- `Shift+Tab` **never** enters Full access (`bypassPermissions`); it always cycles strictly between `Ask`, `Accept edits`, and `Plan` (and exits Full access back to `Ask`).
+- Full access is **never saved** to persistent config (`settings.toml` or SQLite prefs) and resets to `Ask` when switching workspaces.
 
-Launch Luma in the same folder to reopen its active chat. For a different conversation, type `/resume` and select it from the searchable list. The model server starts on the first request, so you can browse history before loading weights.
+### Keybindings & Essential Slash Commands
 
-- `/resume list` prints a numbered list. `/resume 2` continues the second entry in its original workspace.
-- If a project moved, open its new folder and use `/resume 2 --here` to continue a separate copy there.
-- `/new` or `/clear` starts fresh and keeps earlier chats available.
-- Sessions live in `%LOCALAPPDATA%\LocalAssistant\sessions\history.sqlite3`. Earlier profile JSON chats and archives import at startup. A workspace-local `.local_assistant\chat-session.json` imports when you open that project.
+| Control / Command | Action |
+| :--- | :--- |
+| `Shift+Tab` | Cycle `Ask` → `Accept edits` → `Plan` while preserving your input draft |
+| `Ctrl+O` · `/think [on\|off]` | Toggle live dimmed `<think>` stream vs. compact `Thinking…` spinner (`∴ Thought for Xs`) |
+| `/effort [off\|low\|medium\|high]` | Switch reasoning budget (`0 / 768 / 2048 / 4096`) and auto-route `Q4_K_M-imatrix` ↔ `Q6_K-imatrix` |
+| `/model [name\|path]` | Inspect installed local GGUFs with quantization tier, disk footprint, and estimated `tok/s` |
+| `/diff [git]` · `/rewind` (`Esc Esc`) | Inspect colored session diffs or restore `files`, `chat`, or `both` via SHA-256 verified inverse edits *(Linux)* |
+| `/resume` · `/compact` · `/context` | Search & resume saved chats, summarize older turns, or inspect live context-window usage |
+| `/status` · `/cost` · `/config` | View active server/quant/speed telemetry, local token totals, or interactively edit persistent defaults |
+| `Ctrl+R` · `Ctrl+L` · `Ctrl+C` | Reverse-search prompt history, redraw screen, or cancel active generation cleanly |
 
-### Commands
+---
 
-| Command | Action |
-| --- | --- |
-| `/permissions`, `/mode` | Choose a permission mode |
-| `/plan` | Switch to read-only planning |
-| `/model`, `/model 7b` | Pick or switch local weights |
-| `/effort`, `/effort low\|high` | Set reasoning depth & quantization with estimated tok/s (or `/effort budget 512`) |
-| `/think`, `/verbose` (`Ctrl+O`) | Toggle showing live thinking process vs. compact `Thinking…` |
-| `/status`, `/config`, `/cost` | Inspect active model/quant/speed, adjust settings, or view local session stats |
-| `/web auto`, `/web off` | Enable or disable DuckDuckGo queries and public HTTPS page fetches |
-| `/workspace [path]` | Show or change project folder |
-| `/context`, `/compact` | Inspect token usage or summarize older turns |
-| `/history`, `/history all` | Show recent messages or the full saved history |
-| `/save`, `/resume`, `/clear` (`/new`, `/reset`) | Save, select, or start a conversation |
-| `/delete`, `/delete all` | Confirm deletion of this workspace’s chats or all saved chats |
-| `/cls` (`Ctrl+L`), `/help`, `/exit` | Clear the screen, list commands, or quit |
+## Privacy & Security Architecture
 
-## Models and performance
+- **100% Local Inference by Default:** `llama-server` binds exclusively to `127.0.0.1` on an ephemeral port with a freshly generated per-run `--api-key`, `--offline`, `--no-ui`, and `--no-agent`. The HTTP client bypasses system proxies and rejects redirects.
+- **No Hard Runtime Lock-In:** Any standard GGUF file works automatically via header metadata inspection (`src/gguf.rs`); Ollama is never required.
+- **Shared Secret & Boundary Policy (`src/policy.rs`):** Both Linux and Windows enforce identical workspace containment — rejecting symlinks/junctions escaping the root, blocking `.env` / `.env.*` (while permitting `.env.example` / `.sample` / `.template`), SSH keys (`id_rsa`, `id_ed25519`), `.pem` / `.key` / `.p12`, `.npmrc`, `.netrc`, `.aws`, and service-account credential files, skipping binary assets, and respecting root `.gitignore` without false-positiving on source code like `password_hash.rs`.
+- **Crash-Safe Edits:** File writes verify the file has not changed since review, publish atomically via temporary files in the destination directory (with `create_new` fallback when `hard_link` is unsupported), and record SHA-256 checkpoints for conflict-checked `/rewind`.
+- **Clean Repo Hygiene:** Model weights, importance matrices, runtime binaries, user settings, and transcripts live strictly outside Git (`~/.local/share/luma`, `~/.config/luma`, `%LOCALAPPDATA%\LocalAssistant`).
 
-| Download | Size | Typical use |
-| --- | ---: | --- |
-| `luma download 7b` | 4.4 GiB | Qwen 2.5 Coder 7B for quick answers and small edits |
-| `luma download 27b` | 16.4 GiB | Qwen3.8-27B for multi-step coding, with 32 GB system RAM suggested |
+---
 
-Downloads resume from a partial file and verify SHA-256 before exposing the finished GGUF to the agent. `auto` prefers the bundled 27B when available. Put other GGUFs under `models\` or pass `--model C:\path\to\model.gguf`.
+## Documentation & Research
 
-Runtime defaults depend on GGUF metadata and available GPU memory. Earlier measurements on an RTX 4050 laptop recorded about **37 tokens/s** for the GPU-resident 7B and **2.9 tokens/s** for the 27B split across GPU and system RAM. Those figures describe llama.cpp tuning on that machine. The Rust port has no new inference benchmark. [Model setup and measurements](docs/model-setup.md)
+| Document | Contents |
+| :--- | :--- |
+| **[Technical Research Paper (`docs/paper.md`)](docs/paper.md)** | Full quantization research, Qwen3.8-27B hybrid DeltaNet tensor anatomy, bounded-reasoning methodology, Mermaid architecture/sequence/state diagrams, 20-task per-task table, ablations, trade-offs, and reproducibility manifest. |
+| **[Linux Guide (`docs/linux.md`)](docs/linux.md)** | Linux installation from verified BF16 weights, imatrix quantization, interactive terminal controls, `/rewind`, and one-shot / piped CLI usage. |
+| **[Agent Harness (`docs/agent-harness.md`)](docs/agent-harness.md)** | Deep dive into streaming SSE cancellation, context compaction, structured & fallback tool parsing, cross-platform storage, and recorded engineering trade-offs. |
+| **[Model & Runtime Setup (`docs/model-setup.md`)](docs/model-setup.md)** | GGUF metadata discovery, hardware auto-fit heuristics, GPU-resident 7B vs. hybrid CPU+GPU 27B tuning experiments, and Windows/Linux runtime management. |
 
-```powershell
-luma --model 7b --context-length 8192
-luma --model 27b --reasoning-effort low --gpu-reserve-mib 1024
-luma chat --model 7b                 # Plain offline chat without workspace tools
-luma install-runtime --backend cuda-12 --force
-luma --help                          # All native flags and setup commands
-```
-
-The original launcher option names, including `-WorkspacePath`, `-ModelPath`, `-Model`, `-EnableWeb`, `-WebMode`, and `-ThinkingBudget`, remain available. Set `LUMA_HOME` or pass `--home` if the executable lives separately from the installation’s `runtime\` and `models\` directories.
-
-## Privacy and troubleshooting
-
-- The inference server listens on loopback with a per-run key. Luma disables proxies, redirects, the built-in agent, and the web UI for inference. Windows Job Objects clean up the server and shell processes when Luma closes.
-- Web research requires an explicit opt-in. When enabled, the terminal displays each query or URL. Plan mode exposes only project inspection tools.
-- File tools skip linked paths, common secrets, binary files, and root `.gitignore` matches. Session database backups contain readable transcripts.
-- If the launcher asks for a binary, rebuild from the checkout with `cargo build --release --locked`. If the linker or C compiler is missing, install the Visual Studio **Desktop development with C++** workload.
-- If weights fail to load or `llama-server` stops unexpectedly, Luma prints the server log tail and restarts the server on the next prompt; choose the 7B, reduce `--context-length`, or raise `--gpu-reserve-mib`. Missing installations can be restored with `luma install-runtime` and `luma download 7b`.
-
-[Agent architecture and design decisions](docs/agent-harness.md) · [MIT license](LICENSE)
+Licensed under the [MIT License](LICENSE).

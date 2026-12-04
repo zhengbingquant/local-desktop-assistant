@@ -29,7 +29,7 @@ Type `/` at the prompt to open the live filterable Claude Code-style command pal
 | Control | Behavior |
 | --- | --- |
 | `Shift+Tab` or `/permissions [MODE]` (`/mode`) | Cycle `default` (`ask`), `acceptEdits`, or `plan` while preserving your draft (`Shift+Tab` never enters `bypassPermissions`; it exits back to `ask`). `/permissions bypassPermissions` requires confirmation and is never saved to `settings.toml`. |
-| `/effort [off\|low\|medium\|high]` | Pick thinking effort and quantization tier with estimated tokens/sec. `low` uses brief thinking, `q4_0` KV cache, and prefers lower-bit GGUFs (e.g. `Q4_K_M`). `high` uses deep thinking, `q8_0` KV cache, and auto-selects `Q8_0`/`Q6_K` GGUFs of the same model family when installed. |
+| `/effort [off\|low\|medium\|high]` | Pick thinking effort and quantization tier with estimated tokens/sec. `low` uses capped brief thinking (`768` token budget) and fast weights (`Q4_K_M-imatrix`); `high` uses deep thinking (`4096` token budget) and auto-selects high-precision weights (`Q6_K`/`Q8_0`) when installed. All efforts default to `q8_0` KV cache so switching tiers on the same weights does not reload the server. |
 | `/think [on\|off]` (`/verbose`, `Ctrl+O`) | Toggle showing the live dimmed thinking process vs. a compact `Thinking…` spinner and collapsed `∴ Thought for Xs` summary. |
 | `/model [NAME\|PATH]` | Pick from installed local GGUF weights with quantization tags, sizes, and estimated tokens/sec. |
 | `/plan [task]` | Switch to read-only inspection tools (optionally running a task immediately). Starting with `--read-only` locks plan mode. |
@@ -49,7 +49,7 @@ File rewind works across restarts for edits recorded by this version. It reconst
 
 ## Tools and settings
 
-The model can list directories, search literal text, read lines, create files, replace a unique passage in a file, and run a command with an argument array. Default mode shows the exact edit or command for approval. On Linux, accept-edits mode creates new files after displaying the contents. Overwriting an existing file and running a command each require confirmation. Press Enter to decline. Built-in file tools resolve paths within the selected workspace. Approved commands start in that workspace and run with your normal OS permissions. They have a 60-second default timeout and a 300-second maximum.
+The model can list directories, search literal text (with optional `case_insensitive` matching), read lines, create files, replace a unique passage in a file, and run a command with an argument array. Default mode (`ask`) shows the exact edit or command for approval. Accept-edits mode (`acceptEdits`) auto-applies both `write_file` and `edit_file` while displaying colored diffs and recording SHA-256 `/rewind` checkpoints; running a shell command still requires confirmation. Press Enter to decline. Built-in file tools enforce the shared `src/policy.rs` security policy: resolving paths strictly within the selected workspace, blocking symlink escapes and sensitive secret files (`.env`/`.env.*`, SSH keys, `.pem`/`.key`/`.p12`, `.npmrc`, `.netrc`, `.aws`, service-account credentials — while allowing `.env.example` and ordinary source code), respecting root `.gitignore` and skipping binary assets during search, publishing writes atomically with a `create_new` fallback when `hard_link` is unsupported, and skipping missing unquoted `@decorator` tokens (like `@dataclass`) in prompt references. Approved commands start in that workspace and run with your normal OS permissions, with a 60-second default timeout and a 300-second maximum.
 
 Use `/config` to inspect, interactively adjust, auto-tune CPU/GPU threads, or save effective settings. Edit `~/.config/luma/settings.toml` to change defaults including `permission_mode` (`default`, `acceptEdits`, or `plan`), `effort` (`off`, `low`, `medium`, `high`), `show_thinking`, `auto_fit_gpu` (defaults to `true` using `--fit on --fit-target 400` to fill available VRAM automatically for the active KV cache), `gpu_reserve_mib`, optional `kv_cache_type`, optional `low_effort_model` / `high_effort_model`, context window, maximum output, step limit, CPU threads, GPU layers (when `auto_fit_gpu = false`), batch sizes, model path or server binary. Project-root `AGENTS.md` and `CLAUDE.md` supply project instructions, in that order. Luma reads up to 6 KiB per file.
 
@@ -57,15 +57,20 @@ Transcripts are stored under `~/.local/share/luma/sessions/` and checkpointed af
 
 ## Measured laptop profile
 
-On the Ryzen 5 7640HS and 6 GB RTX 4050 Laptop GPU, luma uses 16 GPU layers, six CPU threads, flash attention, and a 16,384-token context. The model's own multi-token prediction head proposes up to three tokens per step. The main model checks those proposals. Set `draft_tokens = 0` in the settings file to turn this off.
+On the Ryzen 5 7640HS (6 cores / 12 threads) and 6 GB RTX 4050 Laptop GPU, Luma defaults to `auto_fit_gpu = true` (`--fit on --fit-target 400`), `8` decode / `12` batch threads, `batch 512 / ubatch 512`, flash attention, `q8_0` KV cache, `--no-reasoning-preserve`, `16,384`-token context, and `3` MTP draft tokens. Set `draft_tokens = 0` in `settings.toml` to disable speculative decoding.
 
-| Profile | Context | Generation, sample 1 | Generation, sample 2 | Free VRAM after tool request |
-| --- | ---: | ---: | ---: | ---: |
-| 18 GPU layers | 8,192 | 4.19 tok/s | 4.20 tok/s | 756 MiB |
-| 18 GPU layers | 16,384 | 4.20 tok/s | 4.20 tok/s | 622 MiB |
-| **16 GPU layers + three draft tokens** | **16,384** | **6.77 tok/s** | **7.98 tok/s** | **710 MiB** |
+### Weight quantization & inference benchmark (Before vs. After)
 
-Each sample generated 72 tokens on AC power. These are generation rates. End-to-end tasks also include model startup, prompt processing, tool execution, and approvals. Raw measurements and server commands are saved in `~/.local/share/luma/logs/server-*.json`.
+Quantizing directly from the verified BF16 checkpoint with a held-out-disjoint importance matrix (`llama-imatrix`) and protecting sensitive Qwen3.8 Gated DeltaNet tensors (`ssm_beta_alpha` in `BF16`, full-attention projections, `output.weight`, and MTP `nextn.eh_proj` in `Q8_0`/`Q6_K`) plus adding `reasoning_budget_tokens` and `ub512` / `q8_0` KV tuning produced the following results on this laptop (24 held-out chunks of 512 tokens for PPL, 6 chunks vs. BF16 for KL-divergence, and 20 executable coding/debugging/math/tool/long-context tasks — full methodology and ablations in [docs/paper.md](paper.md)):
+
+| Configuration | Weight Size | Held-out PPL | Mean KLD vs. BF16 | Same Top Token | 20-Task Accuracy | Avg Prefill | Avg Decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Before**: naive `Q4_K_M`, `q4_0` KV, `ub128`, `6t/6bt` (`effort=off`) | 15.8 GiB | 2.1832 | 0.02903 | 93.79% | 13/20 (65.0%) | 61.0 tok/s | 8.71 tok/s |
+| **After (fast)**: `Q4_K_M-imatrix`, `q8_0` KV, `ub512`, `8t/12bt` (`effort=off`) | 17.2 GiB | 2.1696 | 0.01200 (-58.7%) | 96.21% | 14/20 (70.0%) | 85.1 tok/s | 7.82 tok/s |
+| **After (default)**: `Q4_K_M-imatrix`, `q8_0` KV, `ub512`, `8t/12bt` (`effort=low`, budget `768`) | 17.2 GiB | 2.1696 | 0.01200 (-58.7%) | 96.21% | **17/20 (85.0%)** | **89.1 tok/s** | 7.63 tok/s |
+| **After (high)**: `Q6_K-imatrix`, `q8_0` KV, `ub512`, `8t/12bt` (`effort=high`, budget `2048`) | 21.6 GiB | **2.1395** | **0.00187 (-93.5%)** | **97.45%** | 5/5 on hard misses + tools/long-ctx | **99.4 tok/s** | 5.99 tok/s |
+
+Earlier fixed-layer bring-up measurements (72-token samples on AC power) are preserved in `~/.local/share/luma/logs/server-*.json`: 16 GPU layers + 3 MTP draft tokens at 16K context measured 6.77–7.98 tok/s with 710 MiB VRAM free.
 
 The installed CLI was also tested in a disposable project with a failing subtotal calculation. Qwen read the Python file, proposed the one-line fix, applied it after confirmation, ran the project's two unit tests after confirmation and streamed the passing result. An independent rerun passed both tests.
 
@@ -79,12 +84,17 @@ On this x86-64 Linux machine, the setup uses an NVIDIA driver, Rust, Python 3, u
 cd local-desktop-assistant  # the cloned repository
 python3 scripts/download.py
 bash scripts/runtime.sh install
-bash scripts/runtime.sh convert         # builds Q4_K_M (fast / low-effort quant)
-# Optional: build Q8_0 weights locally for /effort high (~28 GiB, slower decode):
-# bash scripts/runtime.sh convert Q8_0
+bash scripts/runtime.sh convert Q4_K_M  # builds Q4_K_M(-imatrix) with DeltaNet tensor protection
+# Optional: build Q6_K(-imatrix) weights locally for /effort high (~21.6 GiB):
+# bash scripts/runtime.sh convert Q6_K
 . "$HOME/.cargo/env"
 cargo install --locked --path . --root "$HOME/.local"
 luma doctor
 ```
 
-The model and runtime default to `~/.local/share/luma`. Upgrading a Qwork installation reuses its existing data and settings when the Luma directories are absent. `luma doctor` reports the paths in use. To install elsewhere, set `LUMA_DATA` for all setup commands and luma, then check the paths in your settings file. Rerunning the downloader verifies existing files and resumes partial downloads. The installed 17,005,351,136-byte GGUF has SHA-256 `56f8722d69c3a7b5be68451dd6adcc2df670485a8bdba48dda63de1492ec720d`. Its embedded chat template matches the original Qwen template byte for byte. To recheck the file, run `sha256sum -c Qwen3.8-27B-Q4_K_M.gguf.sha256` from the models directory.
+The model and runtime default to `~/.local/share/luma`. Upgrading a Qwork installation reuses its existing data and settings when the Luma directories are absent. `luma doctor` reports the paths in use. To install elsewhere, set `LUMA_DATA` for all setup commands and luma, then check the paths in your settings file. Rerunning the downloader verifies existing files and resumes partial downloads. If `Qwen3.8-27B.imatrix` is present in the models directory, `scripts/runtime.sh convert` applies it automatically alongside BF16 `ssm_beta_alpha` and `Q8_0`/`Q6_K` attention/LM/MTP protection. The verified imatrix artifacts are published on Hugging Face at [`blue1ambient/Qwen3.8-27B-Luma-GGUF`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF) (so you can download them directly into `~/.local/share/luma/models/` without needing 130 GiB for BF16 conversion, or reproduce them locally with the commands above):
+
+- `Qwen3.8-27B-Q4_K_M-imatrix.gguf` (`18,516,160,960` bytes, `17.24 GiB`): SHA-256 `e5180db10c94c2a2a23b6b97793383d6ba0517283a31e26fdf842c1bc0290c90`
+- `Qwen3.8-27B-Q6_K-imatrix.gguf` (`23,211,160,000` bytes, `21.61 GiB`): SHA-256 `933a092ee730f989c35cf3631ee2bbd43be19476128572292cec106e40269892`
+
+Their embedded chat template matches the original Qwen template byte for byte. To recheck a file, run `sha256sum -c Qwen3.8-27B-Q4_K_M-imatrix.gguf.sha256` from the models directory. See [docs/paper.md](paper.md) for the complete quantization research report.

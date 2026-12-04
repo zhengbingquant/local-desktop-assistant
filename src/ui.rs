@@ -136,13 +136,12 @@ pub fn choose(title: &str, options: &[(String, String)], current: usize) -> Resu
     let mut rows = 0;
     let mut filter = String::new();
     loop {
+        let needle = filter.to_lowercase();
         let matches: Vec<_> = options
             .iter()
             .enumerate()
             .filter(|(_, (n, d))| {
-                format!("{n} {d}")
-                    .to_lowercase()
-                    .contains(&filter.to_lowercase())
+                needle.is_empty() || format!("{n} {d}").to_lowercase().contains(&needle)
             })
             .collect();
         idx = idx.min(matches.len().saturating_sub(1));
@@ -219,7 +218,7 @@ pub fn choose(title: &str, options: &[(String, String)], current: usize) -> Resu
                 idx = 0;
                 None
             }
-            KeyCode::Char(c) if !c.is_control() => {
+            KeyCode::Char(c) if !c.is_control() && !k.modifiers.contains(KeyModifiers::CONTROL) => {
                 filter.push(c);
                 idx = 0;
                 None

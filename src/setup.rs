@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub enum Setup {
     /// Install the local llama.cpp Windows backend from a GitHub release
     InstallRuntime {
-        #[arg(long, default_value = "b11748")]
+        #[arg(long, default_value = "b12927")]
         tag: String,
         #[arg(long,default_value="cuda-13",value_parser=["cuda-13","cuda-12","vulkan","cpu"])]
         backend: String,
@@ -32,7 +32,7 @@ pub enum Setup {
     },
     /// Download and verify a GGUF. Interrupted transfers resume on the next invocation.
     Download {
-        #[arg(value_parser=["27b","7b"])]
+        #[arg(value_parser=["27b","27b-q6","7b"])]
         variant: String,
         #[arg(long)]
         vision: bool,
@@ -269,43 +269,51 @@ fn runtime(home: &Path, tag: &str, backend: &str, force: bool, dry: bool) -> Res
     Ok(())
 }
 struct Asset {
+    repo: &'static str,
     file: &'static str,
     bytes: u64,
     hash: &'static str,
 }
 const LARGE: Asset = Asset {
-    file: "Qwen3.8-27B-UD-Q4_K_XL.gguf",
-    bytes: 17559178144,
-    hash: "3f227079003add2511437e5b1e94812e363385225bf6a9b47b0054a72bc8b01e",
+    repo: "blue1ambient/Qwen3.8-27B-Luma-GGUF",
+    file: "Qwen3.8-27B-Q4_K_M-imatrix.gguf",
+    bytes: 18_516_160_960,
+    hash: "e5180db10c94c2a2a23b6b97793383d6ba0517283a31e26fdf842c1bc0290c90",
+};
+const LARGE_Q6: Asset = Asset {
+    repo: "blue1ambient/Qwen3.8-27B-Luma-GGUF",
+    file: "Qwen3.8-27B-Q6_K-imatrix.gguf",
+    bytes: 23_211_160_000,
+    hash: "933a092ee730f989c35cf3631ee2bbd43be19476128572292cec106e40269892",
 };
 const VISION: Asset = Asset {
+    repo: "unsloth/Qwen3.8-27B-GGUF",
     file: "mmproj-F16.gguf",
     bytes: 927607488,
     hash: "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e",
 };
 const MTP: Asset = Asset {
+    repo: "unsloth/Qwen3.8-27B-GGUF",
     file: "MTP/mtp-Qwen3.8-27B-Q4_0.gguf",
     bytes: 1369590656,
     hash: "50d9ce5a6da381bbcfb31061cf73df94a90e6faf8efeddee379a9cb8f1501c6e",
 };
 const SMALL: Asset = Asset {
+    repo: "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
     file: "qwen2.5-coder-7b-instruct-q4_k_m.gguf",
     bytes: 4683073536,
     hash: "509287f78cb4d4cf6b3843734733b914b2c158e43e22a7f4bf5e963800894d3c",
 };
 fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
+    let is_27b = matches!(model, "27b" | "27b-q6");
     ensure!(
-        model == "27b" || !vision && !mtp,
+        is_27b || !vision && !mtp,
         "The vision and MTP options belong to the 27B model"
     );
-    let (folder, repo, mut assets) = if model == "27b" {
-        ("Qwen3.8-27B-HF", "unsloth/Qwen3.8-27B-GGUF", vec![LARGE])
-    } else {
-        (
-            "Qwen2.5-Coder-7B",
-            "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF",
-            vec![SMALL],
-        )
+    let (folder, mut assets) = match model {
+        "27b" => ("Qwen3.8-27B-Luma", vec![LARGE]),
+        "27b-q6" => ("Qwen3.8-27B-Luma", vec![LARGE_Q6]),
+        _ => ("Qwen2.5-Coder-7B", vec![SMALL]),
     };
     if vision {
         assets.push(VISION)
@@ -351,8 +359,8 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
         );
         if offset < asset.bytes {
             let url = format!(
-                "https://huggingface.co/{repo}/resolve/main/{}?download=true",
-                asset.file
+                "https://huggingface.co/{}/resolve/main/{}?download=true",
+                asset.repo, asset.file
             );
             let mut req = client.get(&url);
             if offset > 0 {
@@ -425,7 +433,8 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
     let model = Model::inspect(model::resolve(home, &opt.model)?, opt)?;
     let exe = home.join("runtime/llama.cpp/llama-completion.exe");
     ensure!(exe.is_file(), "Install llama.cpp with luma install-runtime");
-    let reasoning_on = model.reasoning && opt.reasoning_effort != "none";
+    let reasoning_on =
+        model.reasoning && !matches!(opt.reasoning_effort.as_str(), "none" | "off");
     let prompt = format!(
         "You are Luma, a local assistant powered by {:?}. When asked which model you are, give that name. Be clear, practical, and concise.",
         model.name
@@ -472,7 +481,10 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
         &model.top_k.to_string(),
     ]);
     if reasoning_on {
-        cmd.args(["--reasoning-effort", &opt.reasoning_effort]);
+        cmd.args([
+            "--reasoning-effort",
+            model.template_effort(&opt.reasoning_effort),
+        ]);
         if opt.thinking_budget > 0 {
             cmd.args(["--reasoning-budget", &opt.thinking_budget.to_string()]);
         }

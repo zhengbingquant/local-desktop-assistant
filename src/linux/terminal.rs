@@ -16,7 +16,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -313,29 +313,23 @@ pub fn print_help() {
             format!(" {}", muted(&format!("({})", cmd.aliases.join(", "))))
         };
         let label = if cmd.args.is_empty() {
-            format!("{:<15}", cmd.name)
+            accent(cmd.name)
         } else {
-            format!("{} {}", cmd.name, muted(cmd.args))
+            format!("{} {}", accent(cmd.name), muted(cmd.args))
         };
-        let pad = 28usize.saturating_sub(
-            cmd.name.len()
-                + if cmd.args.is_empty() {
-                    0
-                } else {
-                    1 + cmd.args.len()
-                },
-        );
-        println!(
-            "    {}{}{}{}",
-            accent(&label),
-            " ".repeat(pad.max(2)),
-            cmd.desc,
-            alias_hint
-        );
+        let label_len = cmd.name.len()
+            + if cmd.args.is_empty() {
+                0
+            } else {
+                1 + cmd.args.len()
+            };
+        let pad = 28usize.saturating_sub(label_len).max(2);
+        println!("    {}{}{}{}", label, " ".repeat(pad), cmd.desc, alias_hint);
     }
     println!("\n  {}", bold("Keyboard shortcuts"));
     for (keys, desc) in SHORTCUTS {
-        println!("    {:<16} {}", accent(keys), desc);
+        let pad = 16usize.saturating_sub(display_width(keys)).max(2);
+        println!("    {}{}{}", accent(keys), " ".repeat(pad), desc);
     }
     println!(
         "\n  {}",
@@ -409,7 +403,7 @@ pub fn approve_action(
             "  {} {}  {}  {}",
             yellow("?"),
             accent("[y] Allow"),
-            muted("[a] Allow & accept new files"),
+            muted("[a] Allow & accept edits"),
             muted("[n/Esc/Enter] Decline")
         )
     } else {
@@ -689,7 +683,7 @@ pub struct PromptState {
     pub effort_badge: String,
     pub show_thinking: bool,
     pub context_badge: String,
-    pub server_ready: Option<Arc<AtomicBool>>,
+    pub server_state: Option<Arc<AtomicU8>>,
     pub notice: Option<String>,
 }
 
@@ -760,10 +754,8 @@ fn list_at_candidates(root: &Path, partial: &str) -> Vec<(String, bool)> {
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.')
-            || matches!(
-                name.as_str(),
-                "target" | "node_modules" | "__pycache__" | ".git"
-            )
+            || crate::policy::is_ignored_dir(&name)
+            || crate::policy::is_secret_name(&name)
             || name.chars().any(|c| c.is_whitespace() || c.is_control())
         {
             continue;
@@ -825,6 +817,8 @@ pub fn prompt(
     let mut search_query = String::new();
     let mut last_esc: Option<Instant> = None;
     let mut last_ctrl_c: Option<Instant> = None;
+    let mut cached_at_key: Option<String> = None;
+    let mut cached_at_matches: Vec<(String, bool)> = Vec::new();
 
     loop {
         let input: String = buf.iter().collect();
@@ -845,10 +839,16 @@ pub fn prompt(
         } else {
             None
         };
-        let at_matches = match &at_ctx {
-            Some((_, partial)) => list_at_candidates(root, partial),
-            None => Vec::new(),
-        };
+        if let Some((_, partial)) = &at_ctx {
+            if cached_at_key.as_deref() != Some(partial.as_str()) {
+                cached_at_matches = list_at_candidates(root, partial);
+                cached_at_key = Some(partial.clone());
+            }
+        } else if cached_at_key.is_some() {
+            cached_at_key = None;
+            cached_at_matches.clear();
+        }
+        let at_matches = &cached_at_matches;
 
         let menu_len = if !cmd_matches.is_empty() {
             cmd_matches.len()
@@ -1035,13 +1035,15 @@ pub fn prompt(
         } else {
             "thinking: hidden (ctrl+o)"
         };
-        let still_loading = state
-            .server_ready
+        let server_status = state
+            .server_state
             .as_ref()
-            .is_some_and(|flag| !flag.load(Ordering::Acquire));
-        let server_part = match &state.server_ready {
-            Some(_) if still_loading => " · loading…",
-            Some(_) => " · ready",
+            .map(|flag| flag.load(Ordering::Acquire));
+        let still_loading = server_status == Some(crate::backend::STATE_LOADING);
+        let server_part = match server_status {
+            Some(crate::backend::STATE_LOADING) => " · loading…",
+            Some(crate::backend::STATE_READY) => " · ready",
+            Some(_) => " · stopped",
             None => "",
         };
         let tail = format!(
@@ -1067,7 +1069,7 @@ pub fn prompt(
         }
 
         let col: usize = if search_mode {
-            (20 + search_query.len()).min(w)
+            (21 + display_width(&search_query)).min(w)
         } else {
             let input_cols: usize = buf[start..cursor]
                 .iter()

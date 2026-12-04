@@ -172,9 +172,12 @@ impl Agent {
             .model
             .as_ref()
             .context("Download a model or select one with /model")?;
-        if let Some(s) = self.server.as_mut() {
+        if let Some(s) = self.server.as_mut()
+            && s.alive()
+        {
             s.wait_ready(&m.name)?;
         } else {
+            self.server.take();
             self.server = Some(Server::start(&self.home, &self.opt, m)?);
         }
         let mut messages = vec![json!({"role":"system","content":self.system()})];
@@ -769,6 +772,9 @@ impl Agent {
                 self.mode = Mode::Plan;
                 self.known = None;
                 println!("Plan mode · workspace inspection only");
+                if !arg.is_empty() {
+                    self.turn(arg)?;
+                }
             }
             "/mode" | "/permission" | "/permissions" => {
                 if let Some(v) = setting(
@@ -777,7 +783,7 @@ impl Agent {
                     self.mode.key(),
                     &[
                         ("ask", "Confirm every change and command"),
-                        ("workspace", "Accept workspace edits · confirm shell"),
+                        ("workspace", "Accept file edits · confirm deletes & shell"),
                         ("plan", "Read-only project exploration"),
                         ("full", "Allow edits and shell without further prompts"),
                     ],
@@ -830,19 +836,18 @@ impl Agent {
                     }
                 } else {
                     let (low_desc, high_desc, med_desc, off_desc) = if let Some(m) = &self.model {
-                        let low_est = m.estimate_tok_s("q4_0");
-                        let high_est = m.estimate_tok_s("q8_0");
-                        let q8_est = m.estimate_quant_tok_s(8.5, "q8_0");
+                        let est = m.estimate_tok_s(&self.opt.kv_cache_type);
+                        let q8_est = m.estimate_quant_tok_s(8.5, &self.opt.kv_cache_type);
                         (
-                            format!("Brief thinking · lower quant ({} + q4_0 KV) · ~{low_est:.1} tok/s est.", m.quant),
-                            format!("Deep thinking · high quant (q8_0 KV on {}; Q8_0 ~{q8_est:.1} tok/s) · ~{high_est:.1} tok/s est.", m.quant),
-                            format!("Balanced thinking · {} + q8_0 KV · ~{high_est:.1} tok/s est.", m.quant),
-                            format!("Direct answers (no thinking) · q4_0 KV · ~{low_est:.1} tok/s est."),
+                            format!("Brief thinking · {} + {} KV · ~{est:.1} tok/s est.", m.quant, self.opt.kv_cache_type),
+                            format!("Deep thinking · {} + {} KV (Q8_0 ~{q8_est:.1} tok/s) · ~{est:.1} tok/s est.", m.quant, self.opt.kv_cache_type),
+                            format!("Balanced thinking · {} + {} KV · ~{est:.1} tok/s est.", m.quant, self.opt.kv_cache_type),
+                            format!("Direct answers (no thinking) · {} KV · ~{est:.1} tok/s est.", self.opt.kv_cache_type),
                         )
                     } else {
                         (
-                            "Brief thinking · lower quantization".into(),
-                            "Deep thinking · Q8 quantization".into(),
+                            "Brief thinking".into(),
+                            "Deep thinking".into(),
                             "Balanced thinking".into(),
                             "Direct answers (no thinking)".into(),
                         )
@@ -866,27 +871,31 @@ impl Agent {
                             "high" | "xhigh" | "max" | "q8" => "high",
                             _ => bail!("Use /effort off|low|medium|high or /effort budget N"),
                         };
-                        let next_kv = match normalized {
-                            "off" | "low" => "q4_0",
-                            _ => "q8_0",
-                        };
-                        let kv_changed = self.opt.kv_cache_type != next_kv;
-                        self.opt.kv_cache_type = next_kv.to_owned();
                         self.opt.reasoning_effort = normalized.to_owned();
                         let _ = self.store.set_pref("reasoning_effort", &self.opt.reasoning_effort);
-                        let _ = self.store.set_pref("kv_cache_type", &self.opt.kv_cache_type);
-                        if kv_changed {
+                        let next_model = self.model.as_ref().and_then(|m| {
+                            model::model_for_effort(&self.home, normalized, m, &self.opt)
+                                .filter(|next| next.path != m.path)
+                        });
+                        let switched = if let Some(next) = next_model {
+                            self.model = Some(next);
                             self.server.take();
                             self.preload();
-                        }
+                            true
+                        } else {
+                            false
+                        };
                         self.known = None;
+                        let quant = self.model.as_ref().map_or("-", |m| m.quant.as_str());
                         let est = self
                             .model
                             .as_ref()
                             .map_or(0.0, |m| m.estimate_tok_s(&self.opt.kv_cache_type));
                         println!(
-                            "Effort: {} · KV {} · ~{est:.1} tok/s est.",
-                            self.opt.reasoning_effort, self.opt.kv_cache_type
+                            "Effort: {} · {quant} · KV {} · ~{est:.1} tok/s est.{}",
+                            self.opt.reasoning_effort,
+                            self.opt.kv_cache_type,
+                            if switched { " (preloading updated weights…)" } else { "" }
                         );
                         if self.model.as_ref().is_some_and(|m| !m.reasoning) {
                             println!(
@@ -972,6 +981,10 @@ impl Agent {
                 self.known = None;
             }
             if before_show != self.show {
+                if self.show && matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
+                    self.opt.reasoning_effort = "low".into();
+                    let _ = self.store.set_pref("reasoning_effort", "low");
+                }
                 let _ = self
                     .store
                     .set_pref("thinking_display", if self.show { "show" } else { "hide" });

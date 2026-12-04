@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
-    io::{BufWriter, Write},
+    io::{BufReader, BufWriter, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -49,7 +49,7 @@ impl Session {
 
     pub fn title(root: &Path, id: &str) -> Result<String> {
         let file = File::open(Self::dir(root)?.join(format!("{id}.json")))?;
-        let saved: Transcript = serde_json::from_reader(file)?;
+        let saved: Transcript = serde_json::from_reader(BufReader::new(file))?;
         let title = saved
             .messages
             .iter()
@@ -83,7 +83,7 @@ impl Session {
         let guard = lock(&path.with_extension("lock"))?;
         let messages = if resume.is_some() {
             let f = File::open(&path).with_context(|| format!("Cannot open {}", path.display()))?;
-            let saved: Transcript = serde_json::from_reader(f)?;
+            let saved: Transcript = serde_json::from_reader(BufReader::new(f))?;
             if saved.version != 1 || saved.workspace != root {
                 bail!("Session is incompatible with this workspace");
             }
@@ -127,5 +127,14 @@ impl Session {
         writer.get_ref().sync_all()?;
         fs::rename(tmp, &self.path)?;
         Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Avoid leaking empty .lock files when a fresh session exits without saving any messages.
+        if !self.path.exists() {
+            let _ = fs::remove_file(self.path.with_extension("lock"));
+        }
     }
 }

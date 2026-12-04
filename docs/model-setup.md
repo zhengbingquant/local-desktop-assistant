@@ -2,7 +2,7 @@
 
 ## How models are detected
 
-The assistant reads each GGUF file's embedded metadata in `src/model.rs` instead of guessing from file names:
+The assistant reads each GGUF file's embedded metadata via the shared parser in `src/gguf.rs` (consumed by both `src/model.rs` on Windows and `src/linux/models.rs` on Linux) instead of guessing from file names:
 
 | Metadata | Used for |
 | :-- | :-- |
@@ -16,12 +16,13 @@ The `/model` menu shows discovered model filenames and selects the exact file, i
 
 ## Supported models
 
-### Qwen3.8-27B (default)
+### Qwen3.8-27B (default — Luma Surgical IMatrix)
 
-- **GGUF**: `Qwen3.8-27B-UD-Q4_K_XL.gguf`, 17,559,178,144 bytes (16.35 GiB), from [Unsloth](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF)
-- **Download**: `.\scripts\download-model.ps1`
-- **Architecture**: `qwen35` hybrid. Gated DeltaNet linear-attention layers with full attention every fourth layer, so only 16 of 64 layers keep a KV cache. One built-in MTP (multi-token prediction) layer.
-- **License**: Apache 2.0 (per the GGUF metadata)
+- **Default GGUF (`27b`)**: `Qwen3.8-27B-Q4_K_M-imatrix.gguf`, 18,516,160,960 bytes (17.24 GiB), from [`blue1ambient/Qwen3.8-27B-Luma-GGUF`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF) (BF16 `ssm_beta_alpha`, `Q8_0` K/V/LM/MTP, BF16 imatrix; `−58.7%` KLD vs. naive `Q4_K_M`)
+- **High-effort GGUF (`27b-q6`)**: `Qwen3.8-27B-Q6_K-imatrix.gguf`, 23,211,160,000 bytes (21.61 GiB), from [`blue1ambient/Qwen3.8-27B-Luma-GGUF`](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF) (`−93.5%` KLD vs. naive `Q4_K_M`; auto-selected by `/effort high`)
+- **Download**: `luma download 27b` (or `.\scripts\download-model.ps1`) and optionally `luma download 27b-q6` (SHA-256 verified)
+- **Architecture**: `qwen35` hybrid. 48 Gated DeltaNet linear-attention layers + 16 full-attention layers (every 4th layer, so only 16 of 64 layers keep a KV cache) + 1 built-in MTP (multi-token prediction) layer.
+- **License**: Apache 2.0 (inherited from `Qwen/Qwen3.8-27B`)
 
 It does not fit in 6 GB of VRAM: about 12 of its 65 layers run on the GPU and the rest stream from system RAM, so generation is bound by memory bandwidth. The optional `-MTP` download (a separate 1.3 GB draft file) is not needed with the bundled llama.cpp build, which uses the MTP head inside the main GGUF.
 
@@ -35,7 +36,7 @@ With a q8_0 KV cache and a 512 MiB VRAM reserve it fits entirely on the GPU at 8
 
 ## Tuning for this laptop
 
-**Machine**: AMD Ryzen 5 7640HS (6 cores / 12 threads, Zen 4) · 32 GB DDR5-5600 dual channel · NVIDIA RTX 4050 Laptop GPU, 6 GB, PCIe 4.0 x8 · Windows 11 · llama.cpp b11748 (CUDA 13.4 build).
+**Machine**: AMD Ryzen 5 7640HS (6 cores / 12 threads, Zen 4) · 32 GB DDR5-5600 dual channel · NVIDIA RTX 4050 Laptop GPU, 6 GB, PCIe 4.0 x8 · Windows 11 · earlier bring-up baseline measured on llama.cpp `b11748` (CUDA 13.4); Luma 0.2 ships pinned **`b12927`** on both Windows and Linux. For the full `b12927` BF16-imatrix quantization, KL-divergence, and 20-task benchmark study, see [docs/paper.md](paper.md).
 
 `Model::inspect()` in `src/model.rs` picks settings per model. A model counts as *GPU-resident* when its weights take at most 80% of total VRAM.
 
@@ -88,8 +89,8 @@ These figures were recorded with the system prompt and tool schemas used for the
 
 ## Runtime and download
 
-- **Inference**: standalone `llama.cpp`; Ollama is not required. `.\scripts\install-runtime.ps1` downloads the tested build (b11748, CUDA 13) into `runtime\llama.cpp` and checks the SHA-256 digests GitHub publishes. Use `-Backend cuda-12` for older NVIDIA drivers, `-Backend vulkan` or `-Backend cpu` without an NVIDIA GPU, and `-Tag latest -Force` to upgrade.
-- **Entry point**: `llama-server.exe`, launched by the Rust controller, bound to `127.0.0.1` on a temporary port with a per-session API key.
-- **Server config**: Web UI disabled, built-in agent tools disabled, `--offline` set. The Rust controller calls the chat-completions endpoint locally. Weights and runtime setup are available through `luma download` and `luma install-runtime`. The old PowerShell scripts forward to these commands.
+- **Inference**: standalone `llama.cpp`; Ollama is not required. `.\scripts\install-runtime.ps1` (or `luma install-runtime`) downloads the pinned build (`b12927`, CUDA 13) into `runtime\llama.cpp` and checks the SHA-256 digests GitHub publishes. Use `-Backend cuda-12` for older NVIDIA drivers, `-Backend vulkan` or `-Backend cpu` without an NVIDIA GPU, and `-Tag latest -Force` to upgrade. On Linux, `bash scripts/runtime.sh install` installs the matching pinned `b12927` CUDA 12.8 runtime.
+- **Entry point**: `llama-server` / `llama-server.exe`, launched by the Rust controller, bound to `127.0.0.1` on a temporary port with a per-session API key.
+- **Server config**: Web UI disabled (`--no-ui`), built-in agent tools disabled (`--no-agent`), `--offline`, and `--no-reasoning-preserve` set on both platforms. The Rust controller calls the chat-completions endpoint locally. Weights and runtime setup are available through `luma download` / `luma install-runtime` on Windows and `scripts/download.py` / `scripts/runtime.sh` on Linux. The old PowerShell scripts forward to the Rust binary.
 - **Plain chat**: `.\scripts\start-cli.ps1 [-Model auto|27b|7b]` gives a direct chat without workspace tools.
 - Models, caches, and runtime binaries are machine-local and excluded from Git.

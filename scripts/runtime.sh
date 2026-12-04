@@ -14,7 +14,6 @@ revision=37561816e66b5b9153b1b64c10968c18c1e6f4a0
 tag=b12927
 commit=76500211950d5337bc5750df4dd98e8584ed1384
 release="https://github.com/ggml-org/llama.cpp/releases/download/$tag"
-model="$models/Qwen3.8-27B-Q4_K_M.gguf"
 
 archive() {
     local name=$1 digest=$2 file="$runtime/downloads/$1"
@@ -58,7 +57,33 @@ convert() {
         echo "Invalid quantization name: $quant (try Q4_K_M, Q6_K, or Q8_0)" >&2
         return 2
     fi
-    local target="$models/Qwen3.8-27B-${quant}.gguf"
+    local imatrix="$models/Qwen3.8-27B.imatrix"
+    local suffix=""
+    local extra_args=(
+        --tensor-type 'ssm_beta_alpha=bf16'
+        --tensor-type 'attn_k\.weight=q8_0'
+        --tensor-type 'attn_v\.weight=q8_0'
+        --tensor-type 'nextn\.eh_proj=q8_0'
+        --output-tensor-type q8_0
+    )
+    if [[ "$quant" == "Q4_K_M" ]]; then
+        extra_args+=(
+            --tensor-type 'attn_q\.weight=q6_K'
+            --tensor-type 'attn_output\.weight=q6_K'
+            --tensor-type 'ssm_out\.weight=q6_K'
+            --token-embedding-type q6_K
+        )
+    elif [[ "$quant" == "Q6_K" ]]; then
+        extra_args+=(
+            --tensor-type 'attn_q\.weight=q8_0'
+            --tensor-type 'attn_output\.weight=q8_0'
+        )
+    fi
+    if [[ -r "$imatrix" ]]; then
+        extra_args+=(--imatrix "$imatrix")
+        suffix="-imatrix"
+    fi
+    local target="$models/Qwen3.8-27B-${quant}${suffix}.gguf"
     if [[ ! -r "$source_dir/.verified" || "$(<"$source_dir/.verified")" != "$revision" ]]; then
         echo "Run scripts/download.py to verify the pinned Qwen checkpoint first." >&2
         return 1
@@ -77,7 +102,7 @@ convert() {
                 --outtype bf16 --outfile "$intermediate.partial" --model-name Qwen3.8-27B
         mv -- "$intermediate.partial" "$intermediate"
     fi
-    "$runtime/bin/llama-quantize" --max-buffer-size 512 "$intermediate" "$target.partial" "$quant" "$threads"
+    "$runtime/bin/llama-quantize" --max-buffer-size 512 "${extra_args[@]}" "$intermediate" "$target.partial" "$quant" "$threads"
     mv -- "$target.partial" "$target"
     (cd "$models" && sha256sum "${target##*/}" >"${target##*/}.sha256.partial")
     mv -- "$target.sha256.partial" "$target.sha256"

@@ -1,4 +1,5 @@
 //! Local GGUF discovery, quantization metadata, effort profiles, and throughput estimation.
+pub use crate::gguf::{QuantInfo, QuantTier};
 use crate::settings::{Settings, data_dir};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
@@ -44,138 +45,18 @@ impl Effort {
     }
 
     pub fn kv_cache_type(self) -> &'static str {
-        match self {
-            Self::Off | Self::Low => "q4_0",
-            Self::Medium | Self::High => "q8_0",
-        }
+        // q8_0 preserves attention and long-context quality while fitting the same GPU layers
+        // on hybrid models (e.g. Qwen3.8-27B) and avoiding unnecessary server reloads across efforts.
+        let _ = self;
+        "q8_0"
     }
 
     /// Map our user-facing effort level onto the exact token accepted by the GGUF's Jinja template.
     pub fn template_value(self, supported: &[String]) -> Option<&'static str> {
         match self {
             Self::Off => None,
-            Self::Low => Some("low"),
-            Self::Medium => Some("medium"),
-            Self::High => {
-                if supported.iter().any(|s| s == "high") {
-                    Some("high")
-                } else if supported.iter().any(|s| s == "xhigh") {
-                    Some("xhigh")
-                } else {
-                    Some("high")
-                }
-            }
+            other => Some(crate::gguf::map_effort_for_template(other.label(), supported)),
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuantTier {
-    Low,
-    Medium,
-    High,
-}
-
-impl QuantTier {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Low => "fast / low-bit",
-            Self::Medium => "balanced",
-            Self::High => "high precision",
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct QuantInfo {
-    pub label: String,
-    pub bpw: f64,
-    pub tier: QuantTier,
-}
-
-impl QuantInfo {
-    pub fn detect(file_type: Option<u64>, file_name: &str) -> Self {
-        let from_ftype = file_type.and_then(|ft| match ft {
-            0 => Some(("F32", 32.0)),
-            1 => Some(("F16", 16.0)),
-            2 => Some(("Q4_0", 4.5)),
-            3 => Some(("Q4_1", 5.0)),
-            7 => Some(("Q8_0", 8.5)),
-            8 => Some(("Q5_0", 5.5)),
-            9 => Some(("Q5_1", 6.0)),
-            10 => Some(("Q2_K", 3.0)),
-            11 => Some(("Q3_K_S", 3.5)),
-            12 => Some(("Q3_K_M", 3.9)),
-            13 => Some(("Q3_K_L", 4.3)),
-            14 => Some(("Q4_K_S", 4.6)),
-            15 => Some(("Q4_K_M", 4.95)),
-            16 => Some(("Q5_K_S", 5.5)),
-            17 => Some(("Q5_K_M", 5.7)),
-            18 => Some(("Q6_K", 6.6)),
-            19 => Some(("IQ2_XXS", 2.1)),
-            20 => Some(("IQ2_XS", 2.3)),
-            21 => Some(("Q2_K_S", 2.6)),
-            22 => Some(("IQ3_XS", 3.3)),
-            23 => Some(("IQ3_XXS", 3.1)),
-            24 => Some(("IQ1_S", 1.6)),
-            25 => Some(("IQ4_NL", 4.5)),
-            26 => Some(("IQ3_S", 3.4)),
-            27 => Some(("IQ3_M", 3.7)),
-            28 => Some(("IQ2_S", 2.5)),
-            29 => Some(("IQ2_M", 2.7)),
-            30 => Some(("IQ4_XS", 4.3)),
-            31 => Some(("IQ1_M", 1.75)),
-            32 => Some(("BF16", 16.0)),
-            36 => Some(("TQ1_0", 1.7)),
-            37 => Some(("TQ2_0", 2.1)),
-            38 => Some(("MXFP4", 4.3)),
-            _ => None,
-        });
-
-        let upper = file_name.to_ascii_uppercase();
-        let from_name = [
-            ("UD-Q8_K_XL", 8.5),
-            ("UD-Q6_K_XL", 6.7),
-            ("UD-Q5_K_XL", 5.8),
-            ("UD-Q4_K_XL", 5.1),
-            ("UD-Q3_K_XL", 4.1),
-            ("UD-Q2_K_XL", 3.1),
-            ("Q8_0", 8.5),
-            ("Q6_K", 6.6),
-            ("Q5_K_M", 5.7),
-            ("Q5_K_S", 5.5),
-            ("Q5_1", 6.0),
-            ("Q5_0", 5.5),
-            ("Q4_K_M", 4.95),
-            ("Q4_K_S", 4.6),
-            ("Q4_1", 5.0),
-            ("Q4_0", 4.5),
-            ("IQ4_NL", 4.5),
-            ("IQ4_XS", 4.3),
-            ("Q3_K_L", 4.3),
-            ("Q3_K_M", 3.9),
-            ("Q3_K_S", 3.5),
-            ("Q2_K", 3.0),
-            ("BF16", 16.0),
-            ("F16", 16.0),
-        ]
-        .into_iter()
-        .find(|(tag, _)| upper.contains(tag));
-
-        let (label, bpw) = match (from_name, from_ftype) {
-            (Some((tag, b)), _) if tag.starts_with("UD-") => (tag.to_owned(), b),
-            (_, Some((tag, b))) => (tag.to_owned(), b),
-            (Some((tag, b)), None) => (tag.to_owned(), b),
-            (None, None) => ("GGUF".to_owned(), 5.0),
-        };
-        let tier = if bpw > 6.2 {
-            QuantTier::High
-        } else if bpw > 5.2 {
-            QuantTier::Medium
-        } else {
-            QuantTier::Low
-        };
-        Self { label, bpw, tier }
     }
 }
 
@@ -192,6 +73,9 @@ pub struct ModelInfo {
     pub supports_thinking: bool,
     pub supported_efforts: Vec<String>,
     pub quant: QuantInfo,
+    pub sampling_temp: Option<f64>,
+    pub sampling_top_p: Option<f64>,
+    pub sampling_top_k: Option<u64>,
 }
 
 impl ModelInfo {
@@ -208,7 +92,8 @@ impl ModelInfo {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let fields = crate::gguf::metadata(path, None).unwrap_or_default();
+        let fields = crate::gguf::metadata(path, None)
+            .with_context(|| format!("Cannot read GGUF metadata from {}", path.display()))?;
         let get = |k: &str| fields.get(k).unwrap_or(&Value::Null);
 
         let name: String = get("general.name")
@@ -252,16 +137,12 @@ impl ModelInfo {
                 .any(|k| lower.contains(k))
         };
 
-        let mut supported_efforts = Vec::new();
-        for level in ["low", "medium", "high", "xhigh", "max"] {
-            let single = format!("'{level}'");
-            let double = format!("\"{level}\"");
-            if template.contains(&single) || template.contains(&double) {
-                supported_efforts.push(level.to_owned());
-            }
-        }
+        let supported_efforts = crate::gguf::detect_supported_efforts(template);
         let file_type = get("general.file_type").as_u64();
         let quant = QuantInfo::detect(file_type, &file_name);
+        let sampling_temp = get("general.sampling.temp").as_f64();
+        let sampling_top_p = get("general.sampling.top_p").as_f64();
+        let sampling_top_k = get("general.sampling.top_k").as_u64();
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -275,6 +156,9 @@ impl ModelInfo {
             supports_thinking,
             supported_efforts,
             quant,
+            sampling_temp,
+            sampling_top_p,
+            sampling_top_k,
         })
     }
 
@@ -306,25 +190,11 @@ impl ModelInfo {
             supports_thinking: true,
             supported_efforts: vec!["low".into(), "medium".into(), "xhigh".into()],
             quant,
+            sampling_temp: None,
+            sampling_top_p: None,
+            sampling_top_k: None,
         }
     }
-}
-
-fn is_secondary_shard(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".gguf") else {
-        return false;
-    };
-    let Some((prefix, total)) = stem.rsplit_once("-of-") else {
-        return false;
-    };
-    let Some((_, part)) = prefix.rsplit_once('-') else {
-        return false;
-    };
-    total.len() == 5
-        && part.len() == 5
-        && total.bytes().all(|b| b.is_ascii_digit())
-        && part.bytes().all(|b| b.is_ascii_digit())
-        && part != "00001"
 }
 
 fn collect_ggufs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -344,12 +214,16 @@ fn collect_ggufs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             collect_ggufs(&path, depth - 1, out);
         } else if meta.is_file() {
             let lower = name.to_ascii_lowercase();
+            let mut aria2 = path.as_os_str().to_os_string();
+            aria2.push(".aria2");
+            let mut partial = path.as_os_str().to_os_string();
+            partial.push(".partial");
             if lower.ends_with(".gguf")
                 && !lower.contains("mmproj")
                 && !lower.contains("mtp")
-                && !is_secondary_shard(&lower)
-                && !path.with_extension("gguf.aria2").exists()
-                && !path.with_extension("gguf.partial").exists()
+                && !crate::gguf::is_secondary_shard(&lower)
+                && !Path::new(&aria2).exists()
+                && !Path::new(&partial).exists()
                 && meta.len() >= 100 * 1024 * 1024
             {
                 out.push(path);
@@ -421,6 +295,18 @@ pub fn resolve_arg(arg: &str, models: &[ModelInfo]) -> Result<ModelInfo> {
         return ModelInfo::inspect(&canonical);
     }
     let needle = clean.to_ascii_lowercase();
+    if let Some(exact) = models.iter().find(|m| {
+        let fname = m.file_name.to_ascii_lowercase();
+        let stem = m
+            .path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        fname == needle || stem == needle
+    }) {
+        return Ok(exact.clone());
+    }
     let matches: Vec<&ModelInfo> = models
         .iter()
         .filter(|m| {
@@ -469,13 +355,19 @@ pub fn model_for_effort<'a>(
 
     match effort {
         Effort::Low | Effort::Off => {
-            // Prefer fast Q4-class quantizations (highest accuracy within low tier, or lowest overall).
+            // Prefer fast Q4-class quantizations (preferring imatrix/dynamic builds on ties).
             family
                 .iter()
                 .filter(|m| m.quant.tier == QuantTier::Low)
                 .min_by(|a, b| {
-                    let score = |bpw: f64| (bpw - 4.8).abs();
-                    score(a.quant.bpw).total_cmp(&score(b.quant.bpw))
+                    let score = |bpw: f64| (bpw - 4.95).abs();
+                    let imat = |m: &ModelInfo| {
+                        let l = m.file_name.to_ascii_lowercase();
+                        usize::from(!(l.contains("imat") || l.contains("ud-")))
+                    };
+                    imat(a)
+                        .cmp(&imat(b))
+                        .then_with(|| score(a.quant.bpw).total_cmp(&score(b.quant.bpw)))
                 })
                 .or_else(|| {
                     family
@@ -485,7 +377,7 @@ pub fn model_for_effort<'a>(
                 .copied()
         }
         Effort::High => {
-            // Prefer Q8_0 first, then Q6_K / other high-precision quantizations.
+            // Prefer Q8_0 / Q6_K high-precision quantizations (preferring imatrix builds within a rank).
             family
                 .iter()
                 .filter(|m| m.quant.tier == QuantTier::High)
@@ -500,20 +392,35 @@ pub fn model_for_effort<'a>(
                             2
                         }
                     };
+                    let imat = |m: &ModelInfo| {
+                        let l = m.file_name.to_ascii_lowercase();
+                        usize::from(!(l.contains("imat") || l.contains("ud-")))
+                    };
                     rank(a)
                         .cmp(&rank(b))
+                        .then_with(|| imat(a).cmp(&imat(b)))
                         .then_with(|| b.quant.bpw.total_cmp(&a.quant.bpw))
                 })
                 .copied()
         }
         Effort::Medium => {
-            // Prefer the user's configured default or balanced quant.
+            // Prefer a medium-tier quant (e.g. Q5_K_M), else the configured default model.
             let default_canon =
                 fs::canonicalize(&settings.model_file).unwrap_or_else(|_| settings.model_file.clone());
             family
                 .iter()
-                .find(|m| m.path == default_canon)
+                .filter(|m| m.quant.tier == QuantTier::Medium)
+                .min_by(|a, b| {
+                    let imat = |m: &ModelInfo| {
+                        let l = m.file_name.to_ascii_lowercase();
+                        usize::from(!(l.contains("imat") || l.contains("ud-")))
+                    };
+                    imat(a)
+                        .cmp(&imat(b))
+                        .then_with(|| b.quant.bpw.total_cmp(&a.quant.bpw))
+                })
                 .copied()
+                .or_else(|| family.iter().find(|m| m.path == default_canon).copied())
                 .or(Some(current))
         }
     }
@@ -560,10 +467,13 @@ impl HardwareProfile {
     }
 
     pub fn estimate_tok_s(&self, model: &ModelInfo, settings: &Settings, kv_cache: &str) -> f64 {
-        let default_canon =
-            fs::canonicalize(&settings.model_file).unwrap_or_else(|_| settings.model_file.clone());
-        let fixed_ngl = (!settings.auto_fit_gpu && model.path == default_canon)
-            .then_some(settings.gpu_layers as u64);
+        let fixed_ngl = if settings.auto_fit_gpu {
+            None
+        } else {
+            let default_canon =
+                fs::canonicalize(&settings.model_file).unwrap_or_else(|_| settings.model_file.clone());
+            (model.path == default_canon).then_some(settings.gpu_layers as u64)
+        };
         self.estimate_raw(
             model.size_bytes,
             model.block_count,
@@ -635,61 +545,15 @@ impl HardwareProfile {
         settings: &Settings,
         kv_cache: &str,
     ) -> f64 {
-        if size_bytes == 0 {
-            return 0.0;
-        }
-        let blocks = block_count.max(1) as f64;
-        let size_gb = size_bytes as f64 / 1_000_000_000.0;
-        let size_mib = size_bytes as f64 / (1024.0 * 1024.0);
-
-        let gpu_layers = if let Some(ngl) = fixed_ngl {
-            (ngl as f64).min(blocks)
-        } else if self.vram_mib > 750 {
-            let reserve_mib = match kv_cache {
-                "q4_0" | "q4_1" | "iq4_nl" => 680.0,
-                "q8_0" => 850.0,
-                _ => 1150.0,
-            };
-            let avail = (self.vram_mib as f64 - reserve_mib).max(0.0);
-            let per_layer = (size_mib / blocks).max(1.0);
-            (avail / per_layer).floor().min(blocks)
-        } else {
-            0.0
-        };
-
-        let gpu_frac = (gpu_layers / blocks).clamp(0.0, 1.0);
-        let cpu_bw_gb_s = match settings.threads {
-            0..=4 => 42.0,
-            5..=8 => 54.0,
-            _ => 64.0,
-        };
-        let gpu_bw_gb_s = if self.vram_mib >= 16_000 {
-            420.0
-        } else if self.vram_mib >= 10_000 {
-            260.0
-        } else {
-            165.0
-        };
-
-        let sec_per_tok =
-            (size_gb * (1.0 - gpu_frac)) / cpu_bw_gb_s + (size_gb * gpu_frac) / gpu_bw_gb_s;
-        if sec_per_tok <= 0.0 {
-            return 0.0;
-        }
-        let kv_factor = match kv_cache {
-            "q4_0" | "q4_1" | "iq4_nl" => 1.03,
-            "q8_0" => 1.00,
-            _ => 0.96,
-        };
-        let mtp_factor = if has_mtp && settings.draft_tokens > 0 {
-            match settings.draft_tokens {
-                1 => 1.28,
-                2 => 1.52,
-                _ => 1.72,
-            }
-        } else {
-            1.0
-        };
-        ((1.0 / sec_per_tok) * kv_factor * mtp_factor).clamp(0.2, 500.0)
+        crate::gguf::estimate_decode_tps(
+            size_bytes,
+            block_count,
+            self.vram_mib,
+            settings.gpu_reserve_mib as u64,
+            fixed_ngl,
+            settings.threads,
+            kv_cache,
+            if has_mtp { settings.draft_tokens } else { 0 },
+        )
     }
 }

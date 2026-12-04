@@ -3,6 +3,50 @@ use anyhow::{Result, ensure};
 use serde_json::json;
 use std::{collections::HashSet, path::Path};
 
+fn looks_like_file_path(token: &str) -> bool {
+    if token.contains('/') || token.contains('\\') {
+        return true;
+    }
+    let Some((_, ext)) = token.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "py"
+            | "js"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "go"
+            | "java"
+            | "kt"
+            | "rb"
+            | "sh"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "md"
+            | "txt"
+            | "toml"
+            | "json"
+            | "yaml"
+            | "yml"
+            | "xml"
+            | "html"
+            | "css"
+            | "sql"
+            | "lock"
+            | "ini"
+            | "cfg"
+            | "conf"
+    )
+}
+
 pub fn attach(root: &Path, prompt: &str) -> Result<String> {
     let mut refs = HashSet::new();
     let mut output = prompt.to_owned();
@@ -29,22 +73,44 @@ pub fn attach(root: &Path, prompt: &str) -> Result<String> {
                 "Unclosed quote in @file mention"
             );
         }
-        if name.is_empty() || !refs.insert(name.clone()) {
+        if name.is_empty() {
+            continue;
+        }
+        let mut target = name.clone();
+        let mut text = crate::tools::execute(
+            root,
+            "read_file",
+            &json!({"path":target,"max_lines":200}),
+            &mut |_| false,
+        );
+        if text.is_err() && !quoted {
+            let trimmed = name.trim_end_matches(['.', ',', ';', ':', '?', '!', ')', ']', '}']);
+            if !trimmed.is_empty()
+                && trimmed.len() < name.len()
+                && let Ok(ok) = crate::tools::execute(
+                    root,
+                    "read_file",
+                    &json!({"path":trimmed,"max_lines":200}),
+                    &mut |_| false,
+                )
+            {
+                target = trimmed.to_owned();
+                text = Ok(ok);
+            } else if !looks_like_file_path(trimmed) {
+                // Leave non-path tokens like Python/JS decorators (@dataclass, @override) as literal text.
+                continue;
+            }
+        }
+        if !refs.insert(target.clone()) {
             continue;
         }
         ensure!(
             refs.len() <= 8,
             "Use at most eight @file references per prompt"
         );
-        let text = crate::tools::execute(
-            root,
-            "read_file",
-            &json!({"path":name,"max_lines":200}),
-            &mut |_| false,
-        )
-        .map_err(|e| anyhow::anyhow!("@{name}: {e}"))?;
+        let text = text.map_err(|e| anyhow::anyhow!("@{target}: {e}"))?;
         output.push_str(&format!(
-            "\n\n[Referenced file {name:?}, workspace data]\n{text}"
+            "\n\n[Referenced file {target:?}, workspace data]\n{text}"
         ));
     }
     Ok(output)

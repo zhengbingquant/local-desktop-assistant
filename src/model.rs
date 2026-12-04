@@ -1,4 +1,5 @@
 use crate::Options;
+use crate::gguf::{QuantInfo, QuantTier};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -7,23 +8,6 @@ use std::{
 };
 use walkdir::WalkDir;
 
-fn is_secondary_shard(name: &str) -> bool {
-    // Match Hugging Face / llama.cpp multi-part suffixes like "-00002-of-00004.gguf".
-    let Some(stem) = name.strip_suffix(".gguf") else {
-        return false;
-    };
-    let Some((prefix, total)) = stem.rsplit_once("-of-") else {
-        return false;
-    };
-    let Some((_, part)) = prefix.rsplit_once('-') else {
-        return false;
-    };
-    total.len() == 5
-        && part.len() == 5
-        && total.bytes().all(|b| b.is_ascii_digit())
-        && part.bytes().all(|b| b.is_ascii_digit())
-        && part != "00001"
-}
 fn matches_needle(name: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -59,7 +43,7 @@ pub fn discover(home: &Path) -> Vec<PathBuf> {
             name.ends_with(".gguf")
                 && !name.contains("mmproj")
                 && !name.contains("mtp")
-                && !is_secondary_shard(&name)
+                && !crate::gguf::is_secondary_shard(&name)
                 && !p.with_extension("gguf.aria2").exists()
                 && p.metadata().is_ok_and(|m| m.len() >= 100 * 1024 * 1024)
         })
@@ -119,6 +103,7 @@ pub fn resolve(home: &Path, target: &str) -> Result<PathBuf> {
 pub struct Model {
     pub path: PathBuf,
     pub name: String,
+    pub family: String,
     pub ctx: usize,
     pub reasoning: bool,
     pub spec: String,
@@ -129,56 +114,12 @@ pub struct Model {
     pub top_k: u64,
     pub quant: String,
     pub bpw: f64,
+    pub tier: QuantTier,
     pub size_bytes: u64,
     pub block_count: u64,
     pub vram_mib: u64,
+    pub gpu_reserve_mib: u32,
     pub supported_efforts: Vec<String>,
-}
-
-fn detect_quant(file_type: Option<u64>, file_name: &str) -> (String, f64) {
-    let from_ft = file_type.and_then(|ft| match ft {
-        0 => Some(("F32", 32.0)),
-        1 => Some(("F16", 16.0)),
-        2 => Some(("Q4_0", 4.5)),
-        3 => Some(("Q4_1", 5.0)),
-        7 => Some(("Q8_0", 8.5)),
-        8 => Some(("Q5_0", 5.5)),
-        9 => Some(("Q5_1", 6.0)),
-        10 => Some(("Q2_K", 3.0)),
-        11 => Some(("Q3_K_S", 3.5)),
-        12 => Some(("Q3_K_M", 3.9)),
-        13 => Some(("Q3_K_L", 4.3)),
-        14 => Some(("Q4_K_S", 4.6)),
-        15 => Some(("Q4_K_M", 4.95)),
-        16 => Some(("Q5_K_S", 5.5)),
-        17 => Some(("Q5_K_M", 5.7)),
-        18 => Some(("Q6_K", 6.6)),
-        25 => Some(("IQ4_NL", 4.5)),
-        30 => Some(("IQ4_XS", 4.3)),
-        32 => Some(("BF16", 16.0)),
-        _ => None,
-    });
-    let upper = file_name.to_ascii_uppercase();
-    let from_name = [
-        ("UD-Q8_K_XL", 8.5),
-        ("UD-Q6_K_XL", 6.7),
-        ("UD-Q4_K_XL", 5.1),
-        ("Q8_0", 8.5),
-        ("Q6_K", 6.6),
-        ("Q5_K_M", 5.7),
-        ("Q4_K_M", 4.95),
-        ("Q4_0", 4.5),
-        ("Q3_K_M", 3.9),
-        ("BF16", 16.0),
-    ]
-    .into_iter()
-    .find(|(tag, _)| upper.contains(tag));
-    match (from_name, from_ft) {
-        (Some((t, b)), _) if t.starts_with("UD-") => (t.to_owned(), b),
-        (_, Some((t, b))) => (t.to_owned(), b),
-        (Some((t, b)), None) => (t.to_owned(), b),
-        (None, None) => ("GGUF".to_owned(), 5.0),
-    }
 }
 
 impl Model {
@@ -192,61 +133,25 @@ impl Model {
     }
 
     fn estimate_for_bytes(&self, bytes: u64, kv_cache: &str) -> f64 {
-        if bytes == 0 {
-            return 0.0;
-        }
-        let blocks = self.block_count.max(1) as f64;
-        let size_gb = bytes as f64 / 1_000_000_000.0;
-        let size_mib = bytes as f64 / (1024.0 * 1024.0);
-        let gpu_layers = if self.vram_mib > 750 {
-            let reserve = match kv_cache {
-                "q4_0" => 680.0,
-                "q8_0" => 850.0,
-                _ => 1150.0,
-            };
-            let avail = (self.vram_mib as f64 - reserve).max(0.0);
-            let per_layer = (size_mib / blocks).max(1.0);
-            (avail / per_layer).floor().min(blocks)
+        let mtp_draft = if self.spec == "draft-mtp" {
+            if self.resident { 3 } else { 1 }
         } else {
-            0.0
+            0
         };
-        let gpu_frac = (gpu_layers / blocks).clamp(0.0, 1.0);
-        let cpu_bw = 54.0;
-        let gpu_bw = if self.vram_mib >= 16_000 {
-            420.0
-        } else if self.vram_mib >= 10_000 {
-            260.0
-        } else {
-            165.0
-        };
-        let sec = (size_gb * (1.0 - gpu_frac)) / cpu_bw + (size_gb * gpu_frac) / gpu_bw;
-        if sec <= 0.0 {
-            return 0.0;
-        }
-        let kv_factor = match kv_cache {
-            "q4_0" => 1.03,
-            "q8_0" => 1.00,
-            _ => 0.96,
-        };
-        let mtp = if self.spec == "draft-mtp" { 1.28 } else { 1.0 };
-        ((1.0 / sec) * kv_factor * mtp).clamp(0.2, 500.0)
+        crate::gguf::estimate_decode_tps(
+            bytes,
+            self.block_count,
+            self.vram_mib,
+            self.gpu_reserve_mib as u64,
+            None,
+            self.threads.unwrap_or(8) as u16,
+            kv_cache,
+            mtp_draft,
+        )
     }
 
     pub fn template_effort(&self, effort: &str) -> &'static str {
-        match effort {
-            "low" => "low",
-            "medium" => "medium",
-            "high" => {
-                if self.supported_efforts.iter().any(|s| s == "high") {
-                    "high"
-                } else if self.supported_efforts.iter().any(|s| s == "xhigh") {
-                    "xhigh"
-                } else {
-                    "high"
-                }
-            }
-            _ => "low",
-        }
+        crate::gguf::map_effort_for_template(effort, &self.supported_efforts)
     }
 
     pub fn inspect(path: PathBuf, opt: &Options) -> Result<Self> {
@@ -260,6 +165,13 @@ impl Model {
             .to_string_lossy()
             .into_owned();
         let name = get("general.name").as_str().unwrap_or(&stem).to_owned();
+        let basename = get("general.basename").as_str().unwrap_or("").trim();
+        let size_label = get("general.size_label").as_str().unwrap_or("").trim();
+        let family = if !basename.is_empty() && !size_label.is_empty() {
+            format!("{basename}-{size_label}").to_ascii_lowercase()
+        } else {
+            name.to_ascii_lowercase()
+        };
         let arch = get("general.architecture").as_str().unwrap_or("");
         let template = get("tokenizer.chat_template").as_str().unwrap_or("");
         let reasoning = if !template.is_empty() {
@@ -269,18 +181,12 @@ impl Model {
                 .iter()
                 .any(|s| stem.to_lowercase().contains(s))
         };
-        let mut supported_efforts = Vec::new();
-        for level in ["low", "medium", "high", "xhigh", "max"] {
-            if template.contains(&format!("'{level}'")) || template.contains(&format!("\"{level}\""))
-            {
-                supported_efforts.push(level.to_owned());
-            }
-        }
+        let supported_efforts = crate::gguf::detect_supported_efforts(template);
         let block_count = get(&format!("{arch}.block_count"))
             .as_u64()
             .filter(|n| *n > 0)
             .unwrap_or(32);
-        let (quant, bpw) = detect_quant(get("general.file_type").as_u64(), &file_name);
+        let quant_info = QuantInfo::detect(get("general.file_type").as_u64(), &file_name);
         let size = path.metadata()?.len();
         let smi = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32/nvidia-smi.exe"))
@@ -337,6 +243,7 @@ impl Model {
         Ok(Self {
             path,
             name,
+            family,
             ctx,
             reasoning,
             spec,
@@ -351,12 +258,80 @@ impl Model {
             top_k: get("general.sampling.top_k")
                 .as_u64()
                 .unwrap_or(if reasoning { 20 } else { 40 }),
-            quant,
-            bpw,
+            quant: quant_info.label,
+            bpw: quant_info.bpw,
+            tier: quant_info.tier,
             size_bytes: size,
             block_count,
             vram_mib: vram,
+            gpu_reserve_mib: opt.gpu_reserve_mib,
             supported_efforts,
         })
     }
+}
+
+/// Auto-select the best installed GGUF in the active model's family for the requested effort tier.
+pub fn model_for_effort(home: &Path, effort: &str, current: &Model, opt: &Options) -> Option<Model> {
+    let mut family: Vec<Model> = discover(home)
+        .into_iter()
+        .filter_map(|p| Model::inspect(p, opt).ok())
+        .filter(|m| m.family == current.family)
+        .collect();
+    if family.len() <= 1 {
+        return None;
+    }
+    let imat_rank = |m: &Model| {
+        let lower = m
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        usize::from(!(lower.contains("imat") || lower.contains("ud-")))
+    };
+    let chosen_idx = match effort {
+        "off" | "none" | "low" => family
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.tier == QuantTier::Low)
+            .min_by(|(_, a), (_, b)| {
+                imat_rank(a)
+                    .cmp(&imat_rank(b))
+                    .then_with(|| (a.bpw - 4.95).abs().total_cmp(&(b.bpw - 4.95).abs()))
+            })
+            .map(|(i, _)| i),
+        "high" => family
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.tier == QuantTier::High)
+            .min_by(|(_, a), (_, b)| {
+                let rank = |m: &Model| {
+                    let q = m.quant.to_ascii_uppercase();
+                    if q.contains("Q8") {
+                        0
+                    } else if q.contains("Q6") {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| imat_rank(a).cmp(&imat_rank(b)))
+                    .then_with(|| b.bpw.total_cmp(&a.bpw))
+            })
+            .map(|(i, _)| i),
+        "medium" => family
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.tier == QuantTier::Medium)
+            .min_by(|(_, a), (_, b)| {
+                imat_rank(a)
+                    .cmp(&imat_rank(b))
+                    .then_with(|| b.bpw.total_cmp(&a.bpw))
+            })
+            .map(|(i, _)| i),
+        _ => None,
+    }?;
+    Some(family.swap_remove(chosen_idx))
 }

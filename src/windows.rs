@@ -100,9 +100,11 @@ impl Mode {
     fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "ask" | "default" => Self::Ask,
-            "edit" | "edits" | "workspace" | "accept-edits" => Self::Edit,
-            "plan" => Self::Plan,
-            "full" => Self::Full,
+            "edit" | "edits" | "workspace" | "accept-edits" | "acceptedits" | "accept_edits" => {
+                Self::Edit
+            }
+            "plan" | "readonly" | "read-only" => Self::Plan,
+            "full" | "bypasspermissions" | "bypass-permissions" | "bypass" => Self::Full,
             _ => bail!("Use ask, workspace, plan or full"),
         })
     }
