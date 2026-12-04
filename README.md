@@ -2,7 +2,7 @@
 
 [Technical Paper](docs/paper.md) | [Hugging Face Weights](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF) | [Linux Guide](docs/linux.md) | [Agent Harness](docs/agent-harness.md) | [Model Setup](docs/model-setup.md)
 
-![Luma 0.2 end-to-end architecture, hybrid 65-block runtime, and 20-task verified scores](docs/luma-architecture.png)
+![Luma 0.2 interactive terminal welcome banner running Qwen3.8-27B locally](docs/welcome.png)
 
 **A native Rust local coding agent engineered for hybrid Gated DeltaNet reasoning models (`Qwen3.8-27B`) on consumer 6 GB GPUs — zero cloud telemetry, zero Ollama dependency, and verifiable BF16-anchored weight quantization.**
 
@@ -62,6 +62,8 @@ All evaluations use strictly disjoint calibration and test corpora (`96` calibra
 ---
 
 ## System Architecture
+
+![Luma 0.2 end-to-end architecture, hybrid 65-block runtime, and 20-task verified scores](docs/luma-architecture.png)
 
 Luma ships as a **single Rust crate (`luma`)** supporting **Linux and Windows** with shared GGUF metadata inspection (`src/gguf.rs`), shared workspace security policy (`src/policy.rs`), bounded reasoning budgets (`reasoning_budget_tokens` + `--no-reasoning-preserve`), and replaceable local `llama.cpp b12927` inference.
 
@@ -157,8 +159,6 @@ luma
 ---
 
 ## Interactive Terminal, Permissions & Controls
-
-![Luma cyan LOCALAI terminal wordmark and active model](docs/welcome.png)
 
 Type `/` at the prompt for the live filterable command palette, `@` for workspace file completion (Linux), or `!command` for direct confirmed shell commands. Press **Shift+Tab** to cycle safe modes without losing your draft.
 
