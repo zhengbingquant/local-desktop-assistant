@@ -2,9 +2,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs::File,
+    fs::{self, File},
     io::{BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 // GGUF metadata is little endian. Skip vocabulary arrays without allocating their contents.
@@ -129,6 +129,126 @@ pub fn metadata(path: &Path, only: Option<&str>) -> Result<HashMap<String, Value
     Ok(fields)
 }
 
+fn ggml_type_block_size(ggml_type: u32) -> Option<(u64, u64)> {
+    match ggml_type {
+        0 => Some((1, 4)),      // F32
+        1 => Some((1, 2)),      // F16
+        2 => Some((32, 18)),    // Q4_0
+        3 => Some((32, 20)),    // Q4_1
+        6 => Some((32, 22)),    // Q5_0
+        7 => Some((32, 24)),    // Q5_1
+        8 => Some((32, 34)),    // Q8_0
+        9 => Some((32, 40)),    // Q8_1
+        10 => Some((256, 84)),  // Q2_K
+        11 => Some((256, 110)), // Q3_K
+        12 => Some((256, 144)), // Q4_K
+        13 => Some((256, 176)), // Q5_K
+        14 => Some((256, 210)), // Q6_K
+        15 => Some((256, 292)), // Q8_K
+        16 => Some((256, 66)),  // IQ2_XXS
+        17 => Some((256, 74)),  // IQ2_XS
+        18 => Some((256, 98)),  // IQ3_XXS
+        19 => Some((256, 50)),  // IQ1_S
+        20 => Some((32, 18)),   // IQ4_NL
+        21 => Some((256, 110)), // IQ3_S
+        22 => Some((256, 82)),  // IQ2_S
+        23 => Some((256, 136)), // IQ4_XS
+        24 => Some((1, 1)),     // I8
+        25 => Some((1, 2)),     // I16
+        26 => Some((1, 4)),     // I32
+        27 => Some((1, 8)),     // I64
+        28 => Some((1, 8)),     // F64
+        29 => Some((256, 56)),  // IQ1_M
+        30 => Some((1, 2)),     // BF16
+        34 => Some((256, 54)),  // TQ1_0
+        35 => Some((256, 66)),  // TQ2_0
+        39 => Some((32, 17)),   // MXFP4
+        40 => Some((64, 36)),   // NVFP4
+        41 => Some((128, 18)),  // Q1_0
+        _ => None,
+    }
+}
+
+/// Read `(bytes, ggml_type)` of an embedded `per_layer_token_embd.weight` Engram tensor from a GGUF header.
+pub fn embedded_engram_info(path: &Path) -> (u64, Option<u32>) {
+    let Ok(file) = File::open(path) else {
+        return (0, None);
+    };
+    let mut r = BufReader::with_capacity(64 * 1024, file);
+    let Ok(magic) = bytes::<4>(&mut r) else {
+        return (0, None);
+    };
+    if magic != *b"GGUF" {
+        return (0, None);
+    }
+    let Ok(ver) = word(&mut r) else {
+        return (0, None);
+    };
+    if !(2..=3).contains(&ver) {
+        return (0, None);
+    }
+    let (Ok(tensors), Ok(kv_count)) = (length(&mut r), length(&mut r)) else {
+        return (0, None);
+    };
+    if tensors > 100_000 || kv_count > 100_000 {
+        return (0, None);
+    }
+    for _ in 0..kv_count {
+        if string(&mut r).is_err() {
+            return (0, None);
+        }
+        let Ok(kind) = word(&mut r) else {
+            return (0, None);
+        };
+        if skip_value(&mut r, kind).is_err() {
+            return (0, None);
+        }
+    }
+    for _ in 0..tensors {
+        let Ok(tname) = string(&mut r) else {
+            return (0, None);
+        };
+        let Ok(ndims) = word(&mut r) else {
+            return (0, None);
+        };
+        if ndims > 8 {
+            return (0, None);
+        }
+        let mut elems = 1u64;
+        for _ in 0..ndims {
+            let Ok(dim) = length(&mut r) else {
+                return (0, None);
+            };
+            elems = elems.saturating_mul(dim);
+        }
+        let Ok(ggml_type) = word(&mut r) else {
+            return (0, None);
+        };
+        if length(&mut r).is_err() {
+            return (0, None);
+        }
+        if tname == "per_layer_token_embd.weight" {
+            if let Some((block_elems, block_bytes)) = ggml_type_block_size(ggml_type) {
+                return (
+                    elems.div_ceil(block_elems).saturating_mul(block_bytes),
+                    Some(ggml_type),
+                );
+            }
+            return (0, Some(ggml_type));
+        }
+    }
+    (0, None)
+}
+
+/// Detect whether a model path or name represents an uncensored / abliterated variant.
+pub fn is_uncensored_variant(path: &Path, name: &str) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    let lower_path = path.to_string_lossy().to_ascii_lowercase();
+    ["uncensored", "abliterat", "obliterat", "heretic", "dealign"]
+        .iter()
+        .any(|k| lower_name.contains(k) || lower_path.contains(k))
+}
+
 /// Match Hugging Face / llama.cpp multi-part GGUF shards like `-00002-of-00004.gguf` (skipping all except shard 00001).
 pub fn is_secondary_shard(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".gguf") else {
@@ -145,6 +265,121 @@ pub fn is_secondary_shard(name: &str) -> bool {
         && total.bytes().all(|b| b.is_ascii_digit())
         && part.bytes().all(|b| b.is_ascii_digit())
         && part != "00001"
+}
+
+/// Parse `-00001-of-0000N.gguf` shard naming and return `(prefix, total_shards)` when split.
+pub fn split_shard_info(path: &Path) -> Option<(String, u32)> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".gguf")?;
+    let (prefix_part, total_str) = stem.rsplit_once("-of-")?;
+    let (base_prefix, part_str) = prefix_part.rsplit_once('-')?;
+    if total_str.len() == 5
+        && part_str.len() == 5
+        && total_str.bytes().all(|b| b.is_ascii_digit())
+        && part_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        let total = total_str.parse::<u32>().ok()?;
+        if total >= 2 {
+            return Some((base_prefix.to_owned(), total));
+        }
+    }
+    None
+}
+
+/// Discover an external high-precision Engram / PLE table (`.gguf_file`) next to a Qwen4 model
+/// (either in the same folder or in a sibling `engram/` folder). Skips external override when a
+/// single-file GGUF already embeds a >= 6-bit Engram (Q5_1 / Q8_0 / F16 / BF16), avoiding extra
+/// page-cache RSS and load time for zero perplexity gain.
+pub fn find_external_ple(model_path: &Path, arch: &str) -> Option<PathBuf> {
+    if arch != "qwen4exp" {
+        return None;
+    }
+    if split_shard_info(model_path).is_none() {
+        let (bytes, ggml_type) = embedded_engram_info(model_path);
+        if bytes > 0 && matches!(ggml_type, Some(0 | 1 | 7 | 8 | 9 | 14 | 15 | 30)) {
+            return None;
+        }
+    }
+    let parent = model_path.parent()?;
+    let mut dirs = vec![parent.to_path_buf()];
+    if let Some(grand) = parent.parent() {
+        dirs.push(grand.join("engram"));
+        dirs.push(grand.to_path_buf());
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if p.is_file()
+                && lower.contains("engram")
+                && (lower.ends_with(".gguf_file") || lower.ends_with(".gguf"))
+                && p.metadata().is_ok_and(|m| m.len() >= 1 << 30)
+            {
+                candidates.push(p);
+            }
+        }
+    }
+    let rank = |p: &Path| {
+        let l = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if l.contains("q8_0") || l.contains("q8") {
+            0
+        } else if l.contains("bf16") {
+            1
+        } else if l.contains("q5_1") || l.contains("q5") {
+            2
+        } else {
+            3
+        }
+    };
+    candidates.sort_by_key(|p| (rank(p), p.clone()));
+    candidates.into_iter().next()
+}
+
+/// Return `(core_bytes, engram_bytes)` accounting for split shards, embedded Engram, and optional external `--ple` table.
+pub fn model_byte_breakdown(
+    path: &Path,
+    arch: &str,
+    ple_path: Option<&Path>,
+) -> (u64, u64) {
+    let first_len = fs::metadata(path).map_or(0, |m| m.len());
+    let Some((prefix, total)) = split_shard_info(path) else {
+        let embedded_engram = if arch == "qwen4exp" {
+            embedded_engram_info(path).0
+        } else {
+            0
+        };
+        let core = first_len.saturating_sub(embedded_engram);
+        let engram = ple_path
+            .and_then(|p| fs::metadata(p).ok())
+            .map_or(embedded_engram, |m| m.len());
+        return (core, engram);
+    };
+    let Some(dir) = path.parent() else {
+        return (first_len, 0);
+    };
+    let mut core = 0u64;
+    let mut bundled_engram = 0u64;
+    for idx in 1..=total {
+        let shard = dir.join(format!("{prefix}-{idx:05}-of-{total:05}.gguf"));
+        let len = fs::metadata(&shard).map_or(0, |m| m.len());
+        if arch == "qwen4exp" && idx == total {
+            bundled_engram = len;
+        } else {
+            core = core.saturating_add(len);
+        }
+    }
+    let engram = ple_path
+        .and_then(|p| fs::metadata(p).ok())
+        .map_or(bundled_engram, |m| m.len());
+    (core.max(first_len), engram)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,12 +448,18 @@ impl QuantInfo {
 
         let upper = file_name.to_ascii_uppercase();
         let from_name = [
+            ("LUMA-Q4_K_XL", 5.2),
             ("UD-Q8_K_XL", 8.5),
             ("UD-Q6_K_XL", 6.7),
             ("UD-Q5_K_XL", 5.8),
+            ("UD-Q5_K_M", 5.7),
+            ("UD-Q5_K_S", 5.5),
             ("UD-Q4_K_XL", 5.1),
+            ("UD-Q4_K_M", 4.95),
+            ("UD-IQ4_XS", 4.35),
             ("UD-Q3_K_XL", 4.1),
             ("UD-Q2_K_XL", 3.1),
+            ("MXFP4", 4.3),
             ("Q8_0", 8.5),
             ("Q6_K", 6.6),
             ("Q5_K_M", 5.7),
@@ -242,7 +483,9 @@ impl QuantInfo {
         .find(|(tag, _)| upper.contains(tag));
 
         let (label, bpw) = match (from_name, from_ftype) {
-            (Some((tag, b)), _) if tag.starts_with("UD-") => (tag.to_owned(), b),
+            (Some((tag, b)), _) if tag.starts_with("UD-") || tag.starts_with("LUMA-") => {
+                (tag.to_owned(), b)
+            }
             (_, Some((tag, b))) => (tag.to_owned(), b),
             (Some((tag, b)), None) => (tag.to_owned(), b),
             (None, None) => ("GGUF".to_owned(), 5.0),
@@ -269,20 +512,138 @@ pub fn detect_supported_efforts(template: &str) -> Vec<String> {
 }
 
 pub fn map_effort_for_template(effort: &str, supported: &[String]) -> &'static str {
+    let has = |name: &str| supported.iter().any(|s| s == name);
     match effort {
         "low" => "low",
-        "medium" => "medium",
-        "high" => {
-            if supported.iter().any(|s| s == "high") {
+        "medium" => {
+            if has("medium") {
+                "medium"
+            } else if has("high") {
                 "high"
-            } else if supported.iter().any(|s| s == "xhigh") {
+            } else {
+                "low"
+            }
+        }
+        "high" => {
+            if has("xhigh") {
                 "xhigh"
+            } else if has("high") {
+                "high"
             } else {
                 "high"
             }
         }
         _ => "low",
     }
+}
+
+/// Compute a safe GPU MoE expert cache budget (MiB) for `--cpu-moe --moe-cache-mib` on partial-offload
+/// MoE models (e.g. Qwen4-35B-A3B on 6-16 GiB GPUs). Returns `None` when the model fits wholly in VRAM
+/// or when VRAM cannot cover the non-expert backbone + KV + safety reserve.
+pub fn recommended_moe_cache_mib(
+    arch: &str,
+    core_size_bytes: u64,
+    vram_mib: u64,
+    gpu_reserve_mib: u64,
+    ctx: usize,
+    kv_cache: &str,
+    has_mtp: bool,
+) -> Option<u32> {
+    if vram_mib < 4096 {
+        return None;
+    }
+    let core_mib = core_size_bytes / (1024 * 1024);
+    // If the entire core fits comfortably in VRAM, let standard full-GPU offload handle it.
+    if core_mib + gpu_reserve_mib + 512 <= vram_mib {
+        return None;
+    }
+    // Non-expert backbone + compute graph + CUDA context overhead:
+    // - 41-block qwen4exp (with built-in MTP): ~3,960 MiB -> ~1,344 MiB MoE cache on 6 GB GPU
+    // - 40-block qwen4exp (no built-in MTP, e.g. DealignAI Q4_K_M): ~3,260 MiB -> ~2,048 MiB MoE cache
+    let kv_bpe = match kv_cache {
+        "q4_0" | "q4_1" | "iq4_nl" => 0.5625,
+        "q8_0" => 1.0625,
+        _ => 2.0,
+    };
+    let (base_non_expert_mib, kv_elems_per_tok) = if arch == "qwen4exp" {
+        let base = if has_mtp { 3960.0 } else { 3260.0 };
+        (base, 11.0 * 2.0 * 256.0 * 2.0)
+    } else {
+        ((core_mib as f64 * 0.14).max(1600.0), 32.0 * 4.0 * 128.0 * 2.0)
+    };
+    let kv_mib = (ctx as f64 * kv_elems_per_tok * kv_bpe) / (1024.0 * 1024.0);
+    let overhead_mib = (base_non_expert_mib + kv_mib).ceil() as u64;
+    let effective_reserve = gpu_reserve_mib.max(400);
+    let avail = vram_mib.saturating_sub(overhead_mib + effective_reserve);
+    if avail < 256 {
+        return None;
+    }
+    // Round down to nearest 64 MiB and cap below core size.
+    let rounded = (avail / 64) * 64;
+    Some(rounded.min(core_mib.saturating_sub(512)) as u32)
+}
+
+/// MoE-aware decode throughput estimator accounting for active-expert fraction, GPU MoE expert cache, and MTP.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_moe_decode_tps(
+    core_size_bytes: u64,
+    expert_count: u64,
+    expert_used: u64,
+    vram_mib: u64,
+    gpu_reserve_mib: u64,
+    threads: u16,
+    kv_cache: &str,
+    mtp_draft_tokens: u16,
+    arch: &str,
+    ctx: usize,
+) -> f64 {
+    if core_size_bytes == 0 || expert_count <= 1 {
+        return 0.0;
+    }
+    let core_gb = core_size_bytes as f64 / 1_000_000_000.0;
+    // Non-expert backbone (~11-12% of core on Qwen4-35B-A3B) runs on GPU; routed experts (~88%) stream active fraction on CPU/cache.
+    let non_expert_gb = (core_gb * 0.12).min(4.0);
+    let routed_gb = (core_gb - non_expert_gb).max(0.5);
+    let active_frac = (expert_used.max(1) as f64 / expert_count as f64).clamp(0.01, 1.0);
+    let active_routed_gb = routed_gb * active_frac;
+
+    let cache_mib = recommended_moe_cache_mib(
+        arch,
+        core_size_bytes,
+        vram_mib,
+        gpu_reserve_mib,
+        ctx,
+        kv_cache,
+        mtp_draft_tokens > 0,
+    )
+    .unwrap_or(0) as f64;
+    let routed_mib = (routed_gb * 1000.0).max(1.0);
+    // Zipfian expert routing: caching ~7-10% of total experts in VRAM covers ~30-45% of active routed expert lookups.
+    let cache_hit = ((cache_mib / routed_mib).sqrt() * 1.15).clamp(0.0, 0.85);
+    let cpu_routed_gb = active_routed_gb * (1.0 - cache_hit);
+    let gpu_gb = non_expert_gb + active_routed_gb * cache_hit;
+
+    let cpu_bw_gb_s = match threads {
+        0..=4 => 36.0,
+        5..=8 => 46.0,
+        _ => 48.0,
+    };
+    let gpu_bw_gb_s = if vram_mib >= 16_000 {
+        420.0
+    } else if vram_mib >= 10_000 {
+        260.0
+    } else {
+        175.0
+    };
+    // Include fixed per-token dispatch + Engram/DeltaNet overhead (~4.5 ms/tok).
+    let sec_per_tok = cpu_routed_gb / cpu_bw_gb_s + gpu_gb / gpu_bw_gb_s + 0.0045;
+    let mtp_factor = match mtp_draft_tokens {
+        0 => 1.0,
+        1 => 1.28,
+        2 => 1.45,
+        _ => 1.35,
+    };
+    ((1.0 / sec_per_tok) * mtp_factor).clamp(1.0, 500.0)
 }
 
 /// Bandwidth-bound decode throughput estimator shared by Linux and Windows.
