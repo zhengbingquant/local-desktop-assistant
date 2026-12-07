@@ -207,7 +207,9 @@ impl Agent {
                     "reasoning_effort": mapped
                 });
                 if self.opt.thinking_budget > 0 {
-                    body["thinking_budget_tokens"] = self.opt.thinking_budget.into();
+                    body["reasoning_budget_tokens"] = self.opt.thinking_budget.into();
+                    body["reasoning_budget_message"] =
+                        json!("\nI should conclude thinking now and provide the final answer.\n");
                 }
             }
         }

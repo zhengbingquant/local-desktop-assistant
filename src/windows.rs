@@ -33,7 +33,7 @@ struct Options {
     /// Installation directory containing models/ and runtime/
     #[arg(global = true, long, env = "LUMA_HOME")]
     home: Option<PathBuf>,
-    /// auto, 27b, 7b, a local filename fragment, or a GGUF path
+    /// auto, 35b/qwen4, 27b, 7b, a local filename fragment, or a GGUF path
     #[arg(global = true, long, default_value = "auto")]
     model: String,
     #[arg(global=true, long,value_parser=clap::value_parser!(u32).range(2048..=262144))]

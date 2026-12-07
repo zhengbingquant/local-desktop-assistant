@@ -55,40 +55,78 @@ impl Server {
         let mut cmd = Command::new(&exe);
         cmd.current_dir(exe.parent().unwrap())
             .arg("--model")
-            .arg(&m.path)
-            .args([
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--api-key",
-                &key,
-                "--ctx-size",
-                &m.ctx.to_string(),
-                "--parallel",
-                "1",
+            .arg(&m.path);
+        if m.arch == "qwen4exp" {
+            cmd.args(["--load-mode", "auto", "--lazy-mode", "on"]);
+        }
+        if let Some(ple) = &m.ple_path {
+            cmd.arg("--ple").arg(ple);
+        }
+        cmd.args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--api-key",
+            &key,
+            "--ctx-size",
+            &m.ctx.to_string(),
+            "--parallel",
+            "1",
+            "--flash-attn",
+            "on",
+            "--batch-size",
+            if m.is_moe() {
+                "2048"
+            } else if m.resident {
+                "256"
+            } else {
+                "512"
+            },
+            "--ubatch-size",
+            if m.resident { "128" } else { "512" },
+            "--cache-type-k",
+            &opt.kv_cache_type,
+            "--cache-type-v",
+            &opt.kv_cache_type,
+            "--jinja",
+            "--offline",
+            "--no-webui",
+            "--no-agent",
+            "--no-reasoning-preserve",
+            "--reasoning",
+            if m.reasoning { "on" } else { "off" },
+        ]);
+        if let Some(cache_mib) = m.is_moe().then(|| {
+            crate::gguf::recommended_moe_cache_mib(
+                &m.arch,
+                m.core_size_bytes,
+                m.vram_mib,
+                opt.gpu_reserve_mib as u64,
+                m.ctx,
+                &opt.kv_cache_type,
+                m.spec == "draft-mtp",
+            )
+        }).flatten() {
+            cmd.args([
+                "--fit",
+                "off",
+                "--n-gpu-layers",
+                "99",
+                "--cpu-moe",
+                "--moe-cache-mib",
+                &cache_mib.to_string(),
+                "--moe-cache-cpu-share",
+                "0.95",
+            ]);
+        } else {
+            cmd.args([
                 "--fit",
                 "on",
                 "--fit-target",
                 &opt.gpu_reserve_mib.to_string(),
-                "--flash-attn",
-                "on",
-                "--batch-size",
-                if m.resident { "256" } else { "512" },
-                "--ubatch-size",
-                if m.resident { "128" } else { "512" },
-                "--cache-type-k",
-                &opt.kv_cache_type,
-                "--cache-type-v",
-                &opt.kv_cache_type,
-                "--jinja",
-                "--offline",
-                "--no-webui",
-                "--no-agent",
-                "--no-reasoning-preserve",
-                "--reasoning",
-                if m.reasoning { "on" } else { "off" },
             ]);
+        }
         if let Some(n) = m.threads {
             cmd.args(["--threads", &n.to_string()]);
         }
@@ -99,8 +137,15 @@ impl Server {
             cmd.args(["--spec-type", &m.spec]);
         }
         if m.spec == "draft-mtp" {
-            cmd.args(["--spec-draft-n-max", if m.resident { "3" } else { "1" }]);
-            if let Some(p) = &opt.draft_model {
+            let draft_n = if m.arch == "qwen4exp" {
+                "2"
+            } else if m.resident {
+                "3"
+            } else {
+                "1"
+            };
+            cmd.args(["--spec-draft-n-max", draft_n]);
+            if let Some(p) = opt.draft_model.as_ref().or(m.draft_path.as_ref()) {
                 cmd.arg("--model-draft").arg(p);
             }
         }

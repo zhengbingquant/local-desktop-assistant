@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub enum Setup {
     /// Install the local llama.cpp Windows backend from a GitHub release
     InstallRuntime {
-        #[arg(long, default_value = "b12927")]
+        #[arg(long, default_value = "b13023")]
         tag: String,
         #[arg(long,default_value="cuda-13",value_parser=["cuda-13","cuda-12","vulkan","cpu"])]
         backend: String,
@@ -32,7 +32,7 @@ pub enum Setup {
     },
     /// Download and verify a GGUF. Interrupted transfers resume on the next invocation.
     Download {
-        #[arg(value_parser=["27b","27b-q6","7b"])]
+        #[arg(value_parser=["35b","qwen4","27b","27b-q6","7b"])]
         variant: String,
         #[arg(long)]
         vision: bool,
@@ -274,6 +274,18 @@ struct Asset {
     bytes: u64,
     hash: &'static str,
 }
+const QWEN4_CORE: Asset = Asset {
+    repo: "unsloth/Qwen4-35B-A3B-GGUF",
+    file: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+    bytes: 24_719_106_144,
+    hash: "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+};
+const QWEN4_ENGRAM_Q8: Asset = Asset {
+    repo: "unsloth/Qwen4-35B-A3B-GGUF",
+    file: "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+    bytes: 21_760_487_616,
+    hash: "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec",
+};
 const LARGE: Asset = Asset {
     repo: "blue1ambient/Qwen3.8-27B-Luma-GGUF",
     file: "Qwen3.8-27B-Q4_K_M-imatrix.gguf",
@@ -308,9 +320,10 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
     let is_27b = matches!(model, "27b" | "27b-q6");
     ensure!(
         is_27b || !vision && !mtp,
-        "The vision and MTP options belong to the 27B model"
+        "The vision and MTP options belong to the 27B model (Qwen4-35B-A3B includes MTP built in)"
     );
     let (folder, mut assets) = match model {
+        "35b" | "qwen4" => ("Qwen4-35B-A3B", vec![QWEN4_ENGRAM_Q8, QWEN4_CORE]),
         "27b" => ("Qwen3.8-27B-Luma", vec![LARGE]),
         "27b-q6" => ("Qwen3.8-27B-Luma", vec![LARGE_Q6]),
         _ => ("Qwen2.5-Coder-7B", vec![SMALL]),
@@ -440,7 +453,11 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
         model.name
     );
     let mut cmd = Command::new(exe);
-    cmd.arg("--model").arg(&model.path).args([
+    cmd.arg("--model").arg(&model.path);
+    if let Some(ple) = &model.ple_path {
+        cmd.arg("--ple").arg(ple);
+    }
+    cmd.args([
         "--conversation",
         "--interactive-first",
         "--simple-io",
