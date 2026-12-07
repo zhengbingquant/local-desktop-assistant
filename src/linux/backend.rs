@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::models::ModelInfo;
+use crate::models::{HardwareProfile, ModelInfo};
 use crate::settings::{Settings, data_dir, lock, private_dir};
 use crate::terminal::{Spinner, muted};
 
@@ -129,50 +129,103 @@ impl Backend {
         let using_default_model = model.path == default_canon;
         let ctx = s.context.min(model.context_length as usize);
 
-        let mut cmd = Command::new(&s.server_binary);
-        cmd.arg("--model")
-            .arg(&model.path)
-            .args([
-                "--alias",
-                API_ALIAS,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--api-key",
-                &api_key,
-                "--parallel",
-                "1",
-                "--jinja",
-                "--offline",
-                "--no-ui",
-                "--no-agent",
-                "--no-reasoning-preserve",
-                "--cache-ram",
-                "512",
-                "--ctx-size",
-                &ctx.to_string(),
-                "--threads",
-                &s.threads.to_string(),
-                "--threads-batch",
-                &s.batch_threads.to_string(),
-                "--batch-size",
-                &s.batch_size.to_string(),
-                "--ubatch-size",
-                &s.micro_batch.to_string(),
-                "--flash-attn",
-                "on",
-                "--cache-type-k",
-                kv_cache,
-                "--cache-type-v",
-                kv_cache,
-            ])
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(log.try_clone()?)
-            .stderr(log);
+        // For partial-offload MoE models (e.g. Qwen4-35B-A3B), physical-core decode threads beat SMT,
+        // and --batch-size 2048 maximizes prompt prefill throughput.
+        let logical = std::thread::available_parallelism().map_or(8, usize::from);
+        let decode_threads = if model.is_moe() {
+            s.threads.min((logical / 2).max(4) as u16)
+        } else {
+            s.threads
+        };
+        let batch_size = if model.is_moe() {
+            s.batch_size.max(2048)
+        } else {
+            s.batch_size
+        };
 
-        if s.auto_fit_gpu || !using_default_model {
+        let mut cmd = Command::new(&s.server_binary);
+        cmd.arg("--model").arg(&model.path);
+        if model.arch == "qwen4exp" {
+            // b13043+ pins host MoE experts when --moe-cache-mib is active under --load-mode auto,
+            // cutting cold load to ~1s and boosting prefill/decode while keeping Engram lazily paged.
+            cmd.args(["--load-mode", "auto", "--lazy-mode", "on"]);
+        }
+        if let Some(ple) = &model.ple_path {
+            cmd.arg("--ple").arg(ple);
+        }
+        cmd.args([
+            "--alias",
+            API_ALIAS,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--api-key",
+            &api_key,
+            "--parallel",
+            "1",
+            "--jinja",
+            "--offline",
+            "--no-ui",
+            "--no-agent",
+            "--no-reasoning-preserve",
+            "--cache-ram",
+            "512",
+            "--ctx-size",
+            &ctx.to_string(),
+            "--threads",
+            &decode_threads.to_string(),
+            "--threads-batch",
+            &s.batch_threads.to_string(),
+            "--batch-size",
+            &batch_size.to_string(),
+            "--ubatch-size",
+            &s.micro_batch.to_string(),
+            "--flash-attn",
+            "on",
+            "--cache-type-k",
+            kv_cache,
+            "--cache-type-v",
+            kv_cache,
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+
+        // For MoE models that exceed VRAM, keep all non-expert layers + KV on GPU and use a dynamic
+        // GPU MoE expert cache with 0.95 CPU miss share (avoids PCIe thrashing while adapting across turns).
+        let moe_cache_mib = if model.is_moe() && (s.auto_fit_gpu || !using_default_model) {
+            let hw = HardwareProfile::detect();
+            s.moe_cache_mib.or_else(|| {
+                crate::gguf::recommended_moe_cache_mib(
+                    &model.arch,
+                    model.core_size_bytes,
+                    hw.vram_mib,
+                    s.gpu_reserve_mib as u64,
+                    ctx,
+                    kv_cache,
+                    model.has_mtp,
+                )
+            })
+        } else {
+            None
+        };
+
+        if let Some(cache_mib) = moe_cache_mib {
+            let cpu_share = s.moe_cache_cpu_share.unwrap_or(0.95);
+            cmd.args([
+                "--fit",
+                "off",
+                "--n-gpu-layers",
+                "99",
+                "--cpu-moe",
+                "--moe-cache-mib",
+                &cache_mib.to_string(),
+                "--moe-cache-cpu-share",
+                &format!("{cpu_share:.2}"),
+            ]);
+        } else if s.auto_fit_gpu || !using_default_model {
             cmd.args([
                 "--fit",
                 "on",
@@ -184,11 +237,19 @@ impl Backend {
         }
 
         if s.draft_tokens > 0 && model.has_mtp {
+            let draft_n = if model.arch == "qwen4exp" {
+                s.draft_tokens.min(2)
+            } else {
+                s.draft_tokens
+            };
+            if let Some(draft) = &model.draft_path {
+                cmd.arg("--model-draft").arg(draft);
+            }
             cmd.args([
                 "--spec-type",
                 "draft-mtp",
                 "--spec-draft-n-max",
-                &s.draft_tokens.to_string(),
+                &draft_n.to_string(),
             ]);
         }
         let parent = std::process::id() as i32;

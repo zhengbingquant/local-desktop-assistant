@@ -95,6 +95,10 @@ pub struct Settings {
     pub low_effort_model: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_effort_model: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_cpu_share: Option<f32>,
     #[serde(default)]
     pub permission_mode: crate::terminal::Mode,
 }
@@ -110,9 +114,9 @@ impl Settings {
 
     pub fn apply_hardware_tuning(&mut self) {
         let logical = std::thread::available_parallelism().map_or(8, usize::from);
-        self.threads = ((logical * 2) / 3).clamp(4, 16) as u16;
+        self.threads = (logical / 2).clamp(4, 16) as u16;
         self.batch_threads = logical.clamp(4, 32) as u16;
-        self.batch_size = 512;
+        self.batch_size = 2048;
         self.micro_batch = 512;
         self.auto_fit_gpu = true;
         self.gpu_reserve_mib = default_gpu_reserve_mib();
@@ -121,19 +125,44 @@ impl Settings {
     fn defaults() -> Result<Self> {
         let data = data_dir()?;
         let logical = std::thread::available_parallelism().map_or(8, usize::from);
+        let qwen4_ablit = data.join(
+            "models/Qwen4-35B-A3B/SC117-Abliterated-UD-Q4_K_XL/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf",
+        );
+        let qwen4_default =
+            data.join("models/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf");
+        let qwen4_luma =
+            data.join("models/Qwen4-35B-A3B/Luma-Q4_K_XL/Qwen4-35B-A3B-Luma-Q4_K_XL-00001-of-00003.gguf");
+        let model_file = if qwen4_ablit.is_file() {
+            qwen4_ablit
+        } else if qwen4_default.is_file() {
+            qwen4_default
+        } else if qwen4_luma.is_file() {
+            qwen4_luma
+        } else {
+            data.join("models/Qwen3.8-27B-Q4_K_M-imatrix.gguf")
+        };
+        let b13043 = data.join("runtime/b13043/bin/llama-server");
+        let b13023 = data.join("runtime/b13023/bin/llama-server");
+        let server_binary = if b13043.is_file() {
+            b13043
+        } else if b13023.is_file() {
+            b13023
+        } else {
+            data.join("runtime/bin/llama-server")
+        };
         Ok(Self {
-            model_file: data.join("models/Qwen3.8-27B-Q4_K_M.gguf"),
-            server_binary: data.join("runtime/bin/llama-server"),
-            context: 16384,
-            max_tokens: 2048,
+            model_file,
+            server_binary,
+            context: 32768,
+            max_tokens: 4096,
             max_steps: 16,
-            threads: ((logical * 2) / 3).clamp(4, 16) as u16,
+            threads: (logical / 2).clamp(4, 16) as u16,
             batch_threads: logical.clamp(4, 32) as u16,
-            gpu_layers: 16,
+            gpu_layers: 99,
             auto_fit_gpu: true,
             gpu_reserve_mib: default_gpu_reserve_mib(),
-            draft_tokens: 3,
-            batch_size: 512,
+            draft_tokens: 2,
+            batch_size: 2048,
             micro_batch: 512,
             thinking: true,
             effort: Some(crate::models::Effort::Low),
@@ -141,6 +170,8 @@ impl Settings {
             kv_cache_type: None,
             low_effort_model: None,
             high_effort_model: None,
+            moe_cache_mib: None,
+            moe_cache_cpu_share: None,
             permission_mode: Default::default(),
         })
     }

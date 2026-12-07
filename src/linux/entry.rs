@@ -93,7 +93,26 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
     );
     let active_model = ModelInfo::inspect(&s.model_file)
         .unwrap_or_else(|_| ModelInfo::fallback(&s.model_file));
-    println!("Model      {} ({})", active_model.name, active_model.quant.label);
+    if active_model.is_moe() {
+        println!(
+            "Model      {} ({} · {}x{} MoE, {} active · core {:.2} GiB + engram {:.2} GiB)",
+            active_model.name,
+            active_model.quant.label,
+            active_model.block_count,
+            active_model.expert_count,
+            active_model.expert_used_count,
+            active_model.core_size_bytes as f64 / (1u64 << 30) as f64,
+            active_model.engram_size_bytes as f64 / (1u64 << 30) as f64,
+        );
+    } else {
+        println!("Model      {} ({})", active_model.name, active_model.quant.label);
+    }
+    if let Some(ple) = &active_model.ple_path {
+        println!("Engram PLE {}", ple.display());
+    }
+    if let Some(draft) = &active_model.draft_path {
+        println!("MTP Draft  {}", draft.display());
+    }
     let mut ready = true;
     for (label, path) in [("Runtime", &s.server_binary), ("Weights", &s.model_file)] {
         match fs::metadata(path) {
@@ -160,7 +179,26 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
             rev.trim()
         );
     }
-    let gpu_desc = if s.auto_fit_gpu {
+    let gpu_desc = if active_model.is_moe() && s.auto_fit_gpu {
+        let ctx = s.context.min(active_model.context_length as usize);
+        let kv = s.kv_cache_type.as_deref().unwrap_or("q8_0");
+        if let Some(cache) = s.moe_cache_mib.or_else(|| {
+            crate::gguf::recommended_moe_cache_mib(
+                &active_model.arch,
+                active_model.core_size_bytes,
+                hw.vram_mib,
+                s.gpu_reserve_mib as u64,
+                ctx,
+                kv,
+                active_model.has_mtp,
+            )
+        }) {
+            let share = s.moe_cache_cpu_share.unwrap_or(0.95);
+            format!("MoE GPU cache {cache} MiB (cpu-share {share:.2}, all non-experts on GPU)")
+        } else {
+            format!("auto-fit GPU ({} MiB reserve)", s.gpu_reserve_mib)
+        }
+    } else if s.auto_fit_gpu {
         format!("auto-fit GPU ({} MiB reserve)", s.gpu_reserve_mib)
     } else {
         format!("{} GPU layers", s.gpu_layers)

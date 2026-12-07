@@ -65,9 +65,16 @@ pub struct ModelInfo {
     pub path: PathBuf,
     pub file_name: String,
     pub size_bytes: u64,
+    pub core_size_bytes: u64,
+    pub engram_size_bytes: u64,
+    pub ple_path: Option<PathBuf>,
+    pub draft_path: Option<PathBuf>,
     pub name: String,
+    pub arch: String,
     pub family: String,
     pub block_count: u64,
+    pub expert_count: u64,
+    pub expert_used_count: u64,
     pub context_length: u64,
     pub has_mtp: bool,
     pub supports_thinking: bool,
@@ -79,8 +86,12 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    pub fn is_moe(&self) -> bool {
+        self.expert_count > 1
+    }
+
     pub fn inspect(path: &Path) -> Result<Self> {
-        let meta = fs::metadata(path)
+        let _meta = fs::metadata(path)
             .with_context(|| format!("Cannot inspect model {}", path.display()))?;
         let file_name = path
             .file_name()
@@ -96,7 +107,7 @@ impl ModelInfo {
             .with_context(|| format!("Cannot read GGUF metadata from {}", path.display()))?;
         let get = |k: &str| fields.get(k).unwrap_or(&Value::Null);
 
-        let name: String = get("general.name")
+        let mut name: String = get("general.name")
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -105,19 +116,33 @@ impl ModelInfo {
             .filter(|c| !c.is_control())
             .take(128)
             .collect();
-        let arch = get("general.architecture").as_str().unwrap_or("");
+        let uncensored = crate::gguf::is_uncensored_variant(path, &name);
+        if uncensored && !name.to_ascii_lowercase().contains("uncensored") && !name.to_ascii_lowercase().contains("abliterat") {
+            name.push_str(" Uncensored");
+        }
+        let arch = get("general.architecture")
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
         let basename = get("general.basename").as_str().unwrap_or("").trim();
         let size_label = get("general.size_label").as_str().unwrap_or("").trim();
-        let family = if !basename.is_empty() && !size_label.is_empty() {
+        let mut family = if !basename.is_empty() && !size_label.is_empty() {
             format!("{basename}-{size_label}").to_ascii_lowercase()
         } else {
             name.to_ascii_lowercase()
         };
+        if uncensored && !family.contains("uncensored") {
+            family.push_str("-uncensored");
+        }
 
         let block_count = get(&format!("{arch}.block_count"))
             .as_u64()
             .filter(|&n| n > 0)
             .unwrap_or(32);
+        let expert_count = get(&format!("{arch}.expert_count")).as_u64().unwrap_or(0);
+        let expert_used_count = get(&format!("{arch}.expert_used_count"))
+            .as_u64()
+            .unwrap_or(0);
         let context_length = get(&format!("{arch}.context_length"))
             .as_u64()
             .filter(|&n| n > 0)
@@ -126,13 +151,14 @@ impl ModelInfo {
             .as_u64()
             .unwrap_or(0)
             > 0;
+        let draft_path = None;
 
         let template = get("tokenizer.chat_template").as_str().unwrap_or("");
         let supports_thinking = if !template.is_empty() {
             template.contains("<think>") || template.contains("enable_thinking")
         } else {
             let lower = stem.to_ascii_lowercase();
-            ["qwen3", "thinking", "reasoning", "deepseek-r1"]
+            ["qwen3", "qwen4", "thinking", "reasoning", "deepseek-r1"]
                 .iter()
                 .any(|k| lower.contains(k))
         };
@@ -143,14 +169,25 @@ impl ModelInfo {
         let sampling_temp = get("general.sampling.temp").as_f64();
         let sampling_top_p = get("general.sampling.top_p").as_f64();
         let sampling_top_k = get("general.sampling.top_k").as_u64();
+        let ple_path = crate::gguf::find_external_ple(path, &arch);
+        let (core_size_bytes, engram_size_bytes) =
+            crate::gguf::model_byte_breakdown(path, &arch, ple_path.as_deref());
+        let size_bytes = core_size_bytes.saturating_add(engram_size_bytes);
 
         Ok(Self {
             path: path.to_path_buf(),
             file_name,
-            size_bytes: meta.len(),
+            size_bytes,
+            core_size_bytes,
+            engram_size_bytes,
+            ple_path,
+            draft_path,
             name,
+            arch,
             family,
             block_count,
+            expert_count,
+            expert_used_count,
             context_length,
             has_mtp,
             supports_thinking,
@@ -178,17 +215,25 @@ impl ModelInfo {
             .to_string_lossy()
             .into_owned();
         let quant = QuantInfo::detect(None, &file_name);
+        let len = fs::metadata(path).map_or(0, |m| m.len());
         Self {
             path: path.to_path_buf(),
             file_name,
-            size_bytes: fs::metadata(path).map_or(0, |m| m.len()),
+            size_bytes: len,
+            core_size_bytes: len,
+            engram_size_bytes: 0,
+            ple_path: None,
+            draft_path: None,
             name: stem.clone(),
+            arch: String::new(),
             family: stem.to_ascii_lowercase(),
             block_count: 32,
+            expert_count: 0,
+            expert_used_count: 0,
             context_length: 16384,
             has_mtp: false,
             supports_thinking: true,
-            supported_efforts: vec!["low".into(), "medium".into(), "xhigh".into()],
+            supported_efforts: vec!["low".into(), "high".into(), "xhigh".into()],
             quant,
             sampling_temp: None,
             sampling_top_p: None,
@@ -221,6 +266,9 @@ fn collect_ggufs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             if lower.ends_with(".gguf")
                 && !lower.contains("mmproj")
                 && !lower.contains("mtp")
+                && !lower.contains("dflash")
+                && !lower.contains("draft")
+                && !lower.contains("engram")
                 && !crate::gguf::is_secondary_shard(&lower)
                 && !Path::new(&aria2).exists()
                 && !Path::new(&partial).exists()
@@ -294,7 +342,31 @@ pub fn resolve_arg(arg: &str, models: &[ModelInfo]) -> Result<ModelInfo> {
         let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
         return ModelInfo::inspect(&canonical);
     }
-    let needle = clean.to_ascii_lowercase();
+    let lower_clean = clean.to_ascii_lowercase();
+    if matches!(
+        lower_clean.as_str(),
+        "uncensored" | "abliterated" | "obliterated" | "heretic" | "dealignai" | "sc117"
+    ) {
+        if let Some(found) = models
+            .iter()
+            .find(|m| crate::gguf::is_uncensored_variant(&m.path, &m.name))
+        {
+            return Ok(found.clone());
+        }
+    }
+    if matches!(lower_clean.as_str(), "normal" | "standard" | "base" | "ud") {
+        if let Some(found) = models
+            .iter()
+            .find(|m| !crate::gguf::is_uncensored_variant(&m.path, &m.name))
+        {
+            return Ok(found.clone());
+        }
+    }
+    let needle = match lower_clean.as_str() {
+        "qwen4" | "35b" | "a3b" => "qwen4-35b-a3b".to_owned(),
+        "qwen3" | "qwen3.8" | "27b" => "qwen3.8-27b".to_owned(),
+        other => other.to_owned(),
+    };
     if let Some(exact) = models.iter().find(|m| {
         let fname = m.file_name.to_ascii_lowercase();
         let stem = m
@@ -467,6 +539,30 @@ impl HardwareProfile {
     }
 
     pub fn estimate_tok_s(&self, model: &ModelInfo, settings: &Settings, kv_cache: &str) -> f64 {
+        if model.is_moe() {
+            let draft = if model.has_mtp {
+                if model.arch == "qwen4exp" {
+                    settings.draft_tokens.min(2)
+                } else {
+                    settings.draft_tokens
+                }
+            } else {
+                0
+            };
+            let ctx = settings.context.min(model.context_length as usize);
+            return crate::gguf::estimate_moe_decode_tps(
+                model.core_size_bytes,
+                model.expert_count,
+                model.expert_used_count,
+                self.vram_mib,
+                settings.gpu_reserve_mib as u64,
+                settings.threads,
+                kv_cache,
+                draft,
+                &model.arch,
+                ctx,
+            ) * self.calibration;
+        }
         let fixed_ngl = if settings.auto_fit_gpu {
             None
         } else {
@@ -475,7 +571,7 @@ impl HardwareProfile {
             (model.path == default_canon).then_some(settings.gpu_layers as u64)
         };
         self.estimate_raw(
-            model.size_bytes,
+            model.core_size_bytes,
             model.block_count,
             model.has_mtp,
             fixed_ngl,
@@ -493,7 +589,31 @@ impl HardwareProfile {
         kv_cache: &str,
     ) -> f64 {
         let ratio = (target_bpw / base.quant.bpw.max(1.0)).clamp(0.25, 4.0);
-        let scaled_bytes = ((base.size_bytes as f64) * ratio) as u64;
+        let scaled_bytes = ((base.core_size_bytes as f64) * ratio) as u64;
+        if base.is_moe() {
+            let draft = if base.has_mtp {
+                if base.arch == "qwen4exp" {
+                    settings.draft_tokens.min(2)
+                } else {
+                    settings.draft_tokens
+                }
+            } else {
+                0
+            };
+            let ctx = settings.context.min(base.context_length as usize);
+            return crate::gguf::estimate_moe_decode_tps(
+                scaled_bytes,
+                base.expert_count,
+                base.expert_used_count,
+                self.vram_mib,
+                settings.gpu_reserve_mib as u64,
+                settings.threads,
+                kv_cache,
+                draft,
+                &base.arch,
+                ctx,
+            ) * self.calibration;
+        }
         self.estimate_raw(
             scaled_bytes,
             base.block_count,
@@ -514,18 +634,43 @@ impl HardwareProfile {
         if !(0.2..=500.0).contains(&measured_tok_s) {
             return;
         }
-        let default_canon =
-            fs::canonicalize(&settings.model_file).unwrap_or_else(|_| settings.model_file.clone());
-        let fixed_ngl = (!settings.auto_fit_gpu && model.path == default_canon)
-            .then_some(settings.gpu_layers as u64);
-        let raw = self.estimate_raw(
-            model.size_bytes,
-            model.block_count,
-            model.has_mtp,
-            fixed_ngl,
-            settings,
-            kv_cache,
-        );
+        let raw = if model.is_moe() {
+            let draft = if model.has_mtp {
+                if model.arch == "qwen4exp" {
+                    settings.draft_tokens.min(2)
+                } else {
+                    settings.draft_tokens
+                }
+            } else {
+                0
+            };
+            let ctx = settings.context.min(model.context_length as usize);
+            crate::gguf::estimate_moe_decode_tps(
+                model.core_size_bytes,
+                model.expert_count,
+                model.expert_used_count,
+                self.vram_mib,
+                settings.gpu_reserve_mib as u64,
+                settings.threads,
+                kv_cache,
+                draft,
+                &model.arch,
+                ctx,
+            )
+        } else {
+            let default_canon =
+                fs::canonicalize(&settings.model_file).unwrap_or_else(|_| settings.model_file.clone());
+            let fixed_ngl = (!settings.auto_fit_gpu && model.path == default_canon)
+                .then_some(settings.gpu_layers as u64);
+            self.estimate_raw(
+                model.core_size_bytes,
+                model.block_count,
+                model.has_mtp,
+                fixed_ngl,
+                settings,
+                kv_cache,
+            )
+        };
         if raw > 0.1 {
             let sample = (measured_tok_s / raw).clamp(0.35, 2.8);
             self.calibration = if (self.calibration - 1.0).abs() < 1e-6 {

@@ -215,9 +215,9 @@ impl Agent {
     pub fn effective_max_tokens(&self) -> usize {
         let cap = (self.context / 2).max(1);
         match self.effort {
-            Effort::High => self.max_tokens.max(6144).min(cap),
-            Effort::Medium => self.max_tokens.max(4096).min(cap),
-            Effort::Low => self.max_tokens.max(2560).min(cap),
+            Effort::High => self.max_tokens.max(10240).min(cap),
+            Effort::Medium => self.max_tokens.max(6144).min(cap),
+            Effort::Low => self.max_tokens.max(3072).min(cap),
             Effort::Off => self.max_tokens.min(cap),
         }
     }
@@ -225,11 +225,11 @@ impl Agent {
     fn reasoning_budget(&self, max_tokens: usize) -> Option<usize> {
         let target = match self.effort {
             Effort::Off => return None,
-            Effort::Low => 768,
-            Effort::Medium => 2048,
-            Effort::High => 4096,
+            Effort::Low => 1024,
+            Effort::Medium => 3072,
+            Effort::High => 7168,
         };
-        let safe_cap = max_tokens.saturating_sub(512).min((max_tokens * 2) / 3);
+        let safe_cap = max_tokens.saturating_sub(1024).min((max_tokens * 3) / 4);
         (safe_cap >= 128).then_some(target.min(safe_cap))
     }
 
@@ -674,12 +674,12 @@ impl Agent {
         let temp = if thinking {
             self.sampling_temp.unwrap_or(1.0)
         } else {
-            self.sampling_temp.map(|t| t.min(0.6)).unwrap_or(0.6)
+            self.sampling_temp.map(|t| t.min(0.7)).unwrap_or(0.7)
         };
         let top_p = if thinking {
             self.sampling_top_p.unwrap_or(0.95)
         } else {
-            self.sampling_top_p.map(|p| p.min(0.90)).unwrap_or(0.90)
+            self.sampling_top_p.map(|p| p.min(0.80)).unwrap_or(0.80)
         };
         let top_k = self.sampling_top_k.unwrap_or(20);
 
