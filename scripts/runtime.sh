@@ -11,15 +11,16 @@ runtime="$data/runtime"
 source_dir="$data/source/Qwen3.8-27B"
 models="$data/models"
 revision=37561816e66b5b9153b1b64c10968c18c1e6f4a0
-tag=b12927
-commit=76500211950d5337bc5750df4dd98e8584ed1384
-release="https://github.com/ggml-org/llama.cpp/releases/download/$tag"
+# Pinned llama.cpp build with Qwen4 MTP normalization fix (#33778), fast MTP eh_proj (#33702),
+# dynamic GPU MoE cache (--moe-cache-mib / --moe-cache-cpu-share), and --ple Engram support.
+tag=b13023
 
 archive() {
-    local name=$1 digest=$2 file="$runtime/downloads/$1"
+    local name=$1 digest=$2 target=$3 build=$4 file="$runtime/downloads/$1"
     if ! printf '%s  %s\n' "$digest" "$file" | sha256sum --status -c -; then
         curl -fLsS --retry 5 --retry-all-errors --connect-timeout 20 \
-            --continue-at - --output "$file.part" "$release/$name"
+            --continue-at - --output "$file.part" \
+            "https://github.com/ggml-org/llama.cpp/releases/download/$build/$name"
         if ! printf '%s  %s\n' "$digest" "$file.part" | sha256sum --status -c -; then
             rm -f -- "$file.part"
             echo "Digest mismatch for $name. Rerun to download a fresh copy." >&2
@@ -27,15 +28,36 @@ archive() {
         fi
         mv -- "$file.part" "$file"
     fi
-    tar -xzf "$file" --strip-components=1 -C "$runtime/bin"
+    tar -xzf "$file" --strip-components=1 -C "$target"
 }
 
-install_runtime() {
+install_runtime() (
+    local dest="$runtime/$tag/bin"
+    if [[ -x "$dest/llama-server" ]]; then
+        "$dest/llama-server" --version
+        return
+    fi
+    mkdir -p "$runtime/$tag" "$runtime/downloads"
+    local stage
+    stage=$(mktemp -d "$runtime/$tag/.install.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    archive "llama-$tag-bin-ubuntu-cuda-13.5-x64.tar.gz" \
+        090c3e7d120b3f96553342b9627aee0c911d35546cde52394281a76dfd65db02 "$stage" "$tag"
+    archive "cudart-llama-$tag-bin-ubuntu-cuda-13.5-x64.tar.gz" \
+        dcaf53a77192b0a5f313d89ec3467aa9b75729e54dd80f7b1d77eddb02666 "$stage" "$tag"
+    "$stage/llama-server" --version
+    mv -T -- "$stage" "$dest"
+    echo "Installed llama.cpp $tag at $dest"
+)
+
+# Preserve the exact converter and quantizer from the Qwen3.8-27B study.
+install_converter() {
+    local tag=b12927 commit=76500211950d5337bc5750df4dd98e8584ed1384
     mkdir -p "$runtime"/{downloads,bin,converter}
     archive "llama-$tag-bin-ubuntu-cuda-12.8-x64.tar.gz" \
-        b03d9d0cb931a462c0c73a4dc994e213c9b2914bffee912fd5e7b33a6c983d7a
+        b03d9d0cb931a462c0c73a4dc994e213c9b2914bffee912fd5e7b33a6c983d7a "$runtime/bin" "$tag"
     archive "cudart-llama-$tag-bin-ubuntu-cuda-12.8-x64.tar.gz" \
-        df450cd839ebe2608d0c0a3d60bc4c0e5dc467272d9e1248544f4b7f23f093c6
+        df450cd839ebe2608d0c0a3d60bc4c0e5dc467272d9e1248544f4b7f23f093c6 "$runtime/bin" "$tag"
     if [[ ! -d "$runtime/converter/.git" ]]; then
         git init -q "$runtime/converter"
     fi
@@ -88,6 +110,10 @@ convert() {
         echo "Run scripts/download.py to verify the pinned Qwen checkpoint first." >&2
         return 1
     fi
+    if [[ ! -x "$runtime/bin/llama-quantize" || ! -x "$runtime/venv/bin/python" || ! -f "$runtime/converter/convert_hf_to_gguf.py" ]]; then
+        echo "Run scripts/runtime.sh install-converter to install the pinned 27B conversion tools." >&2
+        return 1
+    fi
     mkdir -p "$models"
     if [[ -f "$target" && -r "$target.sha256" ]] && (cd "$models" && sha256sum --status -c "${target##*/}.sha256"); then
         echo "$target is verified."
@@ -110,11 +136,79 @@ convert() {
     echo "Built and hashed $target"
 }
 
+# Build our researched surgical Qwen4-35B-A3B-Luma-Q4_K_XL (+ Q8_0 Engram) directly from BF16 + imatrix.
+convert_qwen4() {
+    local bf16_dir="$data/source/Qwen4-35B-A3B-Unsloth-GGUF"
+    local bf16="$bf16_dir/Qwen4-35B-A3B-BF16-00001-of-00003.gguf"
+    local imatrix="$bf16_dir/imatrix_unsloth.gguf_file"
+    local quantizer="$runtime/$tag/bin/llama-quantize"
+    local out_dir="$models/Qwen4-35B-A3B/Luma-Q4_K_XL"
+    if [[ ! -x "$quantizer" ]]; then
+        echo "Run scripts/runtime.sh install first to install llama.cpp $tag." >&2
+        return 1
+    fi
+    if [[ ! -f "$bf16" || ! -f "$imatrix" ]]; then
+        echo "Place verified Qwen4-35B-A3B-BF16 shards and imatrix_unsloth.gguf_file in $bf16_dir first." >&2
+        return 1
+    fi
+    local recipe
+    recipe=$(mktemp)
+    trap 'rm -f -- "$recipe"' RETURN
+    cat >"$recipe" <<'REC'
+ple_conv1d\.weight=f32
+ssm_beta_alpha\.weight=bf16
+attn_k\.weight=bf16
+attn_v\.weight=bf16
+indexer\.q_proj\.weight=bf16
+indexer\.k_proj\.weight=bf16
+ple_key\.weight=bf16
+ple_value\.weight=bf16
+nextn\.eh_proj\.weight=bf16
+nextn\.hc_head_down\.weight=bf16
+nextn\.hc_head_up\.weight=bf16
+output_hc_down\.weight=bf16
+output_hc_up\.weight=bf16
+token_embd\.weight=q6_k
+output\.weight=q8_0
+attn_qkv_gate\.weight=q8_0
+ssm_out\.weight=q8_0
+attn_q\.weight=q8_0
+attn_output\.weight=q8_0
+hc_attn_down_inject\.weight=q8_0
+hc_ffn_down_inject\.weight=q8_0
+hc_attn_up\.weight=q8_0
+hc_ffn_up\.weight=q8_0
+ffn_gate_shexp\.weight=q8_0
+ffn_up_shexp\.weight=q8_0
+ffn_down_shexp\.weight=q8_0
+blk\.40\.ffn_gate_exps\.weight=q4_k
+blk\.40\.ffn_up_exps\.weight=q4_k
+blk\.40\.ffn_down_exps\.weight=q4_k
+per_layer_token_embd\.weight=q8_0
+REC
+    for b in $(seq 0 39); do
+        local dt=q5_k gt=q4_k
+        if (( b >= 16 || b == 0 || b == 11 )); then dt=q6_k; fi
+        if (( b == 39 )); then gt=q6_k; elif (( b >= 24 || b == 0 || b == 7 )); then gt=q5_k; fi
+        printf 'blk\\.%d\\.ffn_down_exps\\.weight=%s\nblk\\.%d\\.ffn_gate_exps\\.weight=%s\nblk\\.%d\\.ffn_up_exps\\.weight=%s\n' \
+            "$b" "$dt" "$b" "$gt" "$b" "$gt" >>"$recipe"
+    done
+    local threads
+    threads=$(nproc)
+    mkdir -p "$out_dir"
+    "$quantizer" --keep-split --max-buffer-size 2048 --imatrix "$imatrix" \
+        --tensor-type-file "$recipe" --override-kv general.quantized_by=str:Luma \
+        "$bf16" "$out_dir/Qwen4-35B-A3B-Luma-Q4_K_XL.gguf" Q4_K_M "$threads"
+    echo "Built surgical Qwen4-35B-A3B-Luma-Q4_K_XL in $out_dir"
+}
+
 mkdir -p "$runtime"
 exec 9>"$runtime/.install.lock"
 flock 9
 case "${1:-}" in
     install) install_runtime ;;
+    install-converter) install_converter ;;
     convert) convert "${2:-Q4_K_M}" ;;
-    *) echo "Usage: $0 {install|convert [Q4_K_M|Q6_K|Q8_0|...]}" >&2; exit 2 ;;
+    convert-qwen4) convert_qwen4 ;;
+    *) echo "Usage: $0 {install|install-converter|convert [Q4_K_M|Q6_K|Q8_0|...]|convert-qwen4}" >&2; exit 2 ;;
 esac
