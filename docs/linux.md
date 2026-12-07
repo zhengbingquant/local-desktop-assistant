@@ -2,7 +2,7 @@
 
 ![Cyan LOCALAI wordmark above the active model in Luma](welcome.png)
 
-A local Rust terminal coding agent for Qwen3.8-27B. Run it from the project you want it to work on. It opens the prompt immediately and starts preloading its private loopback llama.cpp server in the background so the model is ready (or nearly ready) by the time you send your first message. The server stays warm between turns, remembers your `/effort` and `/think` choices across sessions, and releases GPU memory when you exit.
+A local Rust terminal coding agent optimized for **`Qwen4-35B-A3B`** (default) and **`Qwen3.8-27B`** on `llama.cpp b13043`. Run it from the project you want it to work on. It opens the prompt immediately and starts preloading its private loopback llama.cpp server in the background so the model is ready (in **`~1.0 second`** for `Qwen4-35B-A3B` with `--load-mode auto --lazy-mode on`) by the time you send your first message. The server stays warm between turns, remembers your `/effort` and `/think` choices across sessions, and releases GPU memory when you exit.
 
 ```bash
 luma
@@ -29,7 +29,7 @@ Type `/` at the prompt to open the live filterable Claude Code-style command pal
 | Control | Behavior |
 | --- | --- |
 | `Shift+Tab` or `/permissions [MODE]` (`/mode`) | Cycle `default` (`ask`), `acceptEdits`, or `plan` while preserving your draft (`Shift+Tab` never enters `bypassPermissions`; it exits back to `ask`). `/permissions bypassPermissions` requires confirmation and is never saved to `settings.toml`. |
-| `/effort [off\|low\|medium\|high]` | Pick thinking effort and quantization tier with estimated tokens/sec. `low` uses capped brief thinking (`768` token budget) and fast weights (`Q4_K_M-imatrix`); `high` uses deep thinking (`4096` token budget) and auto-selects high-precision weights (`Q6_K`/`Q8_0`) when installed. All efforts default to `q8_0` KV cache so switching tiers on the same weights does not reload the server. |
+| `/effort [off\|low\|medium\|high]` | Pick thinking effort and quantization tier with estimated tokens/sec. `low` uses capped brief thinking (`1024` token budget); `medium` maps to Qwen4 `high` (`3072` budget); `high` maps to Qwen4 `xhigh` (`7168` budget, `10240` max tokens) and auto-selects high-precision paired weights when installed. All efforts default to `q8_0` KV cache so switching tiers on the same weights does not reload the server. |
 | `/think [on\|off]` (`/verbose`, `Ctrl+O`) | Toggle showing the live dimmed thinking process vs. a compact `Thinking…` spinner and collapsed `∴ Thought for Xs` summary. |
 | `/model [NAME\|PATH]` | Pick from installed local GGUF weights with quantization tags, sizes, and estimated tokens/sec. |
 | `/plan [task]` | Switch to read-only inspection tools (optionally running a task immediately). Starting with `--read-only` locks plan mode. |
@@ -57,7 +57,9 @@ Transcripts are stored under `~/.local/share/luma/sessions/` and checkpointed af
 
 ## Measured laptop profile
 
-On the Ryzen 5 7640HS (6 cores / 12 threads) and 6 GB RTX 4050 Laptop GPU, Luma defaults to `auto_fit_gpu = true` (`--fit on --fit-target 400`), `8` decode / `12` batch threads, `batch 512 / ubatch 512`, flash attention, `q8_0` KV cache, `--no-reasoning-preserve`, `16,384`-token context, and `3` MTP draft tokens. Set `draft_tokens = 0` in `settings.toml` to disable speculative decoding.
+On the Ryzen 5 7640HS (6 cores / 12 threads, 30 GiB RAM) and 6 GB RTX 4050 Laptop GPU running **`llama.cpp b13043`**, Luma defaults to **`Qwen4-35B-A3B Uncensored`** (`SC117` pre-transplanted `abliterated-UD-Q4_K_XL` core + `--ple Q8_0` Engram, `43.3 GiB` total) at `32,768`-token context (`q8_0` KV cache), `6` physical decode / `12` batch threads, `batch 2048 / ubatch 512`, `--load-mode auto --lazy-mode on --cpu-moe --moe-cache-mib 1344 --moe-cache-cpu-share 0.95`, and `2` MTP draft tokens — achieving **`1.00s` cold load**, **`40.7–42.7 tok/s` thinking/coding decode** (`61%` MTP acceptance), **`0 MiB` swap**, **`7.8935` WikiText-2 PPL** (`+0.31%` vs. BF16), **`18/20 (90.0%)` GPQA Diamond Thinking**, and **`0/12` hard refusals + `0/12` caveats**. See [docs/qwen4-study.md](qwen4-study.md) for the complete Qwen4-35B-A3B and abliterated shootout study.
+
+When switching to dense `Qwen3.8-27B` via `/model`, Luma automatically uses `--fit on --fit-target 400` and `q8_0` KV cache (`6.91 tok/s` decode / `206.2 tok/s` prefill on `b13023`, up from `4.95 tok/s` on `b12927`). Set `draft_tokens = 0` in `settings.toml` to disable speculative decoding.
 
 ### Weight quantization & inference benchmark (Before vs. After)
 

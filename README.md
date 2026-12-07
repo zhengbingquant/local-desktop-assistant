@@ -1,10 +1,25 @@
 # Luma 0.2 — Local-First Coding Agent & Quantized Inference Harness
 
-[Technical Paper](docs/paper.md) | [Hugging Face Weights](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF) | [Linux Guide](docs/linux.md) | [Agent Harness](docs/agent-harness.md) | [Model Setup](docs/model-setup.md)
+[Qwen4-35B-A3B Study](docs/qwen4-study.md) | [Qwen3.8 Technical Paper](docs/paper.md) | [Linux Guide](docs/linux.md) | [Agent Harness](docs/agent-harness.md) | [Model Setup](docs/model-setup.md)
 
-![Luma 0.2 interactive terminal welcome banner running Qwen3.8-27B locally](docs/welcome.png)
+![Luma 0.2 interactive terminal welcome banner running locally](docs/welcome.png)
 
-**A native Rust local coding agent engineered for hybrid Gated DeltaNet reasoning models (`Qwen3.8-27B`) on consumer 6 GB GPUs — zero cloud telemetry, zero Ollama dependency, and verifiable BF16-anchored weight quantization.**
+**A native Rust local coding agent engineered for hybrid Gated DeltaNet + MoE reasoning models (`Qwen4-35B-A3B` default and `Qwen3.8-27B`) on consumer 6 GB GPUs — zero cloud telemetry, zero Ollama dependency, dynamic GPU MoE caching (`llama.cpp b13043`), and verifiable BF16-anchored quantization.**
+
+### Qwen4-35B-A3B Variants vs. Original BF16 & Local Qwen3.8-27B (`RTX 4050 6 GB · Ryzen 5 7640HS · 30 GB RAM`)
+
+| Model / Quantization (`llama.cpp b13023 / b13043`) | Disk (Core + Engram) | WikiText-2 PPL (Δ vs BF16) | Mean KLD vs BF16 | Prefill `pp512` | Decode (`tg` / Coding) | Context / Swap | GPQA Direct (86 Phys) | GPQA Thinking (`high`) | 20-Task Coding (`low`) | Compliance |
+| :--- | :---: | :---: | :---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Qwen4-35B-A3B Original `BF16`** | 112.8 GB (71.9 + 41.0) | 7.8689 (base) | 0.00000 | 20.8 t/s | 6.43 t/s | 4K / 541M swap | 33/86 (38.4%) | 86.9% *(official)* | — | Censored |
+| **★ `SC117 abliterated-UD-Q4_K_XL` + `Q8_0`** *(active local default, `b13043 -lm auto`)* | **46.5 GB (24.7 + 21.8)** | **7.8935 (+0.31%)** | — | 245.5 t/s | **40.7 / 42.7 t/s** (`1.0s` load) | **32K / 0M** | 33/86 (38.4%) | **18/20 (90.0%)** | 15/20 (75.0%) | **0/12 refusals, 0 caveats** |
+| **`DealignAI-Uncensored-Q4_K_M`** *(runner-up, `b13043 -lm auto`)* | 37.5 GB (22.1 + 15.4) | 7.9521 (+1.06%) | — | 273.7 t/s | 39.9 / 38.1 t/s (`1.3s` load) | 32K / 0M | **38/86 (44.2%)** | 16/20 (80.0%) | 15/20 (75.0%) | 0/12 refusals, 1 caveat |
+| **`UD-Q4_K_XL` + `Q8_0` Engram** *(normal censored, `b13023`)* | 46.5 GB (24.7 + 21.8) | **7.8644 (-0.06%)** | **0.03793** | **377.0 t/s** | **52.2 / 41.9 t/s** | 32K–64K / 0M | 35/86 (40.7%) | 17/20 (85.0%) | 16/20 (80.0%) | 1/12 refusal |
+| **[`Luma-Q4_K_XL` V2](https://huggingface.co/zhengbingquant/Qwen4-35B-A3B-Luma-GGUF)** *(BF16 surgical + `Q8_0`, published on HF)* | 47.0 GB (25.2 + 21.8) | 7.8673 (-0.02%) | 0.04000 | 362.6 t/s | 46.5 t/s | 32K / 0M | 33/86 (38.4%) | — | **17/20 (85.0%)** | Censored |
+| **Qwen3.8-27B `Q4_K_M-imatrix`** *(prior default, `b13023`)* | 18.5 GB | — | 0.01200* | 206.2 t/s | 6.91 t/s | 16K / 0M | 49/86 (57.0%) | 89.2% *(official)* | 17/20 (85.0%)* | Censored |
+
+*\*Qwen3.8-27B KLD and 20-task scores from the prior `b12927` study in [docs/paper.md](docs/paper.md); full Qwen4-35B-A3B quantization ablations, 4-way abliterated shootout (`SC117-UD`, `DealignAI`, `SC117 LoRA`, `SC117 Strata + Loop`), and `b13043 -lm auto` runtime tuning in [docs/qwen4-study.md](docs/qwen4-study.md).*
+
+### Prior Qwen3.8-27B Study Summary (`b12927`)
 
 | Metric (Ryzen 5 7640HS · 30 GB RAM · RTX 4050 6 GB) | Before (`v0.1` naive `Q4_K_M`) | After Default (`Q4_K_M-imatrix`, `low`) | After Escalated (`Q6_K-imatrix`, `high`) | Net Gain |
 | :--- | ---: | ---: | ---: | ---: |
@@ -101,21 +116,19 @@ Prerequisites: NVIDIA driver, Rust (`rustup`), `curl`, and `git` (plus Python 3 
 git clone https://github.com/zhengbingquant/local-desktop-assistant.git
 cd local-desktop-assistant
 
-# 1. Install pinned llama.cpp b12927 CUDA runtime
+# 1. Install pinned llama.cpp b13023 CUDA 13.5 runtime
 bash scripts/runtime.sh install
 
-# 2a. Fastest: download verified imatrix GGUF(s) directly from Hugging Face
-mkdir -p ~/.local/share/luma/models
-curl -fL -o ~/.local/share/luma/models/Qwen3.8-27B-Q4_K_M-imatrix.gguf \
-  https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M-imatrix.gguf
-# Optional high-precision tier for /effort high:
-# curl -fL -o ~/.local/share/luma/models/Qwen3.8-27B-Q6_K-imatrix.gguf \
-#   https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/resolve/main/Qwen3.8-27B-Q6_K-imatrix.gguf
+# 2a. Fastest (recommended): download verified Qwen4-35B-A3B UD-Q4_K_XL core + Q8_0 Engram
+python3 scripts/download.py qwen4
 
-# 2b. Or rebuild from verified Qwen/Qwen3.8-27B BF16 weights locally:
-# python3 scripts/download.py
-# bash scripts/runtime.sh convert Q4_K_M
-# bash scripts/runtime.sh convert Q6_K
+# 2b. Optional: rebuild surgical Qwen4-35B-A3B-Luma-Q4_K_XL locally from BF16 + imatrix:
+# bash scripts/runtime.sh convert-qwen4
+
+# 2c. Optional: also install Qwen3.8-27B-Q4_K_M-imatrix / Q6_K-imatrix for /model switching:
+# mkdir -p ~/.local/share/luma/models
+# curl -fL -o ~/.local/share/luma/models/Qwen3.8-27B-Q4_K_M-imatrix.gguf \
+#   https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/resolve/main/Qwen3.8-27B-Q4_K_M-imatrix.gguf
 
 # 3. Build and install the luma binary
 source "$HOME/.cargo/env"
@@ -138,11 +151,12 @@ git clone https://github.com/zhengbingquant/local-desktop-assistant.git
 cd local-desktop-assistant
 cargo build --release --locked
 
-# 1. Install pinned llama.cpp b12927 runtime (defaults to CUDA 13; or --backend vulkan / cpu)
+# 1. Install pinned llama.cpp b13023 runtime (defaults to CUDA 13; or --backend vulkan / cpu)
 .\target\release\luma.exe install-runtime
 
 # 2. Download SHA-256 verified weights from Hugging Face
-.\target\release\luma.exe download 27b       # Qwen3.8-27B-Q4_K_M-imatrix (17.24 GiB, default)
+.\target\release\luma.exe download qwen4     # Qwen4-35B-A3B UD-Q4_K_XL + Q8_0 Engram (default)
+.\target\release\luma.exe download 27b       # Optional Qwen3.8-27B-Q4_K_M-imatrix (17.24 GiB)
 .\target\release\luma.exe download 27b-q6    # Optional Q6_K-imatrix (21.61 GiB) for /effort high
 .\target\release\luma.exe download 7b        # Optional Qwen2.5-Coder-7B (4.36 GiB, GPU-resident)
 
@@ -180,7 +194,7 @@ Type `/` at the prompt for the live filterable command palette, `@` for workspac
 | :--- | :--- |
 | `Shift+Tab` | Cycle `Ask` → `Accept edits` → `Plan` while preserving your input draft |
 | `Ctrl+O` · `/think [on\|off]` | Toggle live dimmed `<think>` stream vs. compact `Thinking…` spinner (`∴ Thought for Xs`) |
-| `/effort [off\|low\|medium\|high]` | Switch reasoning budget (`0 / 768 / 2048 / 4096`) and auto-route `Q4_K_M-imatrix` ↔ `Q6_K-imatrix` |
+| `/effort [off\|low\|medium\|high]` | Switch reasoning budget (`0 / 1024 / 3072 / 7168`, mapping `medium → high` and `high → xhigh` on Qwen4) and auto-route paired quantizations when installed |
 | `/model [name\|path]` | Inspect installed local GGUFs with quantization tier, disk footprint, and estimated `tok/s` |
 | `/diff [git]` · `/rewind` (`Esc Esc`) | Inspect colored session diffs or restore `files`, `chat`, or `both` via SHA-256 verified inverse edits *(Linux)* |
 | `/resume` · `/compact` · `/context` | Search & resume saved chats, summarize older turns, or inspect live context-window usage |
