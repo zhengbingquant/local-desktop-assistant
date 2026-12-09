@@ -188,15 +188,23 @@ fn runtime(home: &Path, tag: &str, backend: &str, force: bool, dry: bool) -> Res
             .context("GitHub did not supply a SHA-256 digest")?;
         let archive = tmp.path().join("download.zip");
         let mut file = File::create(&archive)?;
-        client
+        let mut response = client
             .get(
                 a["browser_download_url"]
                     .as_str()
                     .context("Missing asset URL")?,
             )
             .send()?
-            .error_for_status()?
-            .copy_to(&mut file)?;
+            .error_for_status()?;
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            ensure!(!crate::interrupted(), "Runtime download interrupted");
+            let n = response.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+        }
         drop(file);
         ensure!(
             checksum(&archive)?.eq_ignore_ascii_case(expected),
@@ -341,19 +349,45 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
     for asset in assets {
         let path = dir.join(asset.file);
         fs::create_dir_all(path.parent().unwrap())?;
-        if path.is_file() {
-            if path.metadata()?.len() == asset.bytes && checksum(&path)? == asset.hash {
-                println!("{} verified.", path.display());
-                continue;
+        let control = path.with_added_extension("aria2");
+        ensure!(
+            !control.try_exists()?,
+            "An aria2 download is pending for {}",
+            path.display()
+        );
+        let original = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file() && !crate::linked(&meta),
+                    "Expected a regular model file at {}",
+                    path.display()
+                );
+                let digest = checksum(&path)?;
+                if meta.len() == asset.bytes && digest == asset.hash {
+                    println!("{} verified.", path.display());
+                    continue;
+                }
+                ensure!(
+                    crate::ui::confirm(&format!(
+                        "Replace {} after verifying the new download?",
+                        path.display()
+                    ))?,
+                    "Cancelled"
+                );
+                Some(digest)
             }
-            if !crate::ui::confirm(&format!(
-                "Replace {} after verifying the new download?",
-                path.display()
-            ))? {
-                bail!("Cancelled");
-            }
-        }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        // Keep the existing partial filename so interrupted installations can resume.
         let partial = path.with_extension("gguf.part");
+        if let Ok(meta) = fs::symlink_metadata(&partial) {
+            ensure!(
+                meta.is_file() && !crate::linked(&meta),
+                "Expected a regular download file at {}",
+                partial.display()
+            );
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -381,9 +415,12 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
             }
             let mut resp = req.send()?;
             if offset > 0 && resp.status().as_u16() == 416 {
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
                 resp = client.get(&url).send()?;
+                resp = resp.error_for_status()?;
+                ensure!(
+                    resp.status().as_u16() == 200,
+                    "Expected a complete replacement download"
+                );
             }
             resp = resp.error_for_status()?;
             if resp.status().as_u16() == 206 {
@@ -433,10 +470,28 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
             fs::remove_file(partial)?;
             bail!("Model checksum mismatch. Run the download again.");
         }
-        fs::rename(&partial, &path)?;
-        let control = path.with_extension("gguf.aria2");
-        if control.is_file() {
-            fs::remove_file(control)?;
+        ensure!(
+            !control.try_exists()?,
+            "An aria2 download started for {}",
+            path.display()
+        );
+        if let Some(digest) = original {
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(
+                meta.is_file() && !crate::linked(&meta) && checksum(&path)? == digest,
+                "Existing model changed during download. Verified download is at {}",
+                partial.display()
+            );
+            fs::rename(&partial, &path)?;
+        } else {
+            let mut staged = tempfile::TempPath::try_from_path(&partial)?;
+            staged.disable_cleanup(true);
+            staged.persist_noclobber(&path).with_context(|| {
+                format!(
+                    "Could not install model. Verified download is at {}",
+                    partial.display()
+                )
+            })?;
         }
         println!("Verified {}", path.display());
     }
@@ -444,25 +499,17 @@ fn weights(home: &Path, model: &str, vision: bool, mtp: bool) -> Result<()> {
 }
 fn plain(home: &Path, opt: &Options) -> Result<()> {
     let model = Model::inspect(model::resolve(home, &opt.model)?, opt)?;
-    let exe = home.join("runtime/llama.cpp/llama-completion.exe");
+    let exe = home.join("runtime/llama.cpp/llama-cli.exe");
     ensure!(exe.is_file(), "Install llama.cpp with luma install-runtime");
-    let reasoning_on =
-        model.reasoning && !matches!(opt.reasoning_effort.as_str(), "none" | "off");
+    let reasoning_on = model.reasoning && !matches!(opt.reasoning_effort.as_str(), "none" | "off");
     let prompt = format!(
         "You are Luma, a local assistant powered by {:?}. When asked which model you are, give that name. Be clear, practical, and concise.",
         model.name
     );
     let mut cmd = Command::new(exe);
-    cmd.arg("--model").arg(&model.path);
-    if let Some(ple) = &model.ple_path {
-        cmd.arg("--ple").arg(ple);
-    }
+    crate::runtime::configure_model(&mut cmd, opt, &model);
     cmd.args([
-        "--conversation",
-        "--interactive-first",
         "--simple-io",
-        "--offline",
-        "--jinja",
         "--system-prompt",
         &prompt,
         "--verbosity",
@@ -472,22 +519,6 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
         "--log-colors",
         "off",
         "--no-display-prompt",
-        "--ctx-size",
-        &model.ctx.to_string(),
-        "--fit",
-        "on",
-        "--fit-target",
-        &opt.gpu_reserve_mib.to_string(),
-        "--flash-attn",
-        "on",
-        "--cache-type-k",
-        &opt.kv_cache_type,
-        "--cache-type-v",
-        &opt.kv_cache_type,
-        "--batch-size",
-        if model.resident { "256" } else { "512" },
-        "--ubatch-size",
-        if model.resident { "128" } else { "512" },
         "--reasoning",
         if reasoning_on { "on" } else { "off" },
         "--temp",
@@ -502,26 +533,9 @@ fn plain(home: &Path, opt: &Options) -> Result<()> {
             "--reasoning-effort",
             model.template_effort(&opt.reasoning_effort),
         ]);
-        if opt.thinking_budget > 0 {
-            cmd.args(["--reasoning-budget", &opt.thinking_budget.to_string()]);
-        }
-    }
-    if let Some(n) = model.threads {
-        cmd.args(["--threads", &n.to_string()]);
-    }
-    if let Some(n) = opt.batch_threads {
-        cmd.args(["--threads-batch", &n.to_string()]);
-    }
-    if model.spec != "none" {
-        cmd.args(["--spec-type", &model.spec]);
-    }
-    if model.spec == "draft-mtp" {
-        cmd.args([
-            "--spec-draft-n-max",
-            if model.resident { "3" } else { "1" },
-        ]);
-        if let Some(p) = &opt.draft_model {
-            cmd.arg("--model-draft").arg(p);
+        let budget = opt.reasoning_budget();
+        if budget > 0 {
+            cmd.args(["--reasoning-budget", &budget.to_string()]);
         }
     }
     println!("{} · plain local chat", safe(&model.name));
@@ -535,7 +549,7 @@ fn install_command(home: &Path) -> Result<()> {
     };
     use winreg::{
         RegKey, RegValue,
-        enums::{HKEY_CURRENT_USER, REG_EXPAND_SZ},
+        enums::{HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ},
     };
     let bin =
         std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
@@ -543,33 +557,69 @@ fn install_command(home: &Path) -> Result<()> {
             .join("LocalAssistant")
             .join("bin");
     fs::create_dir_all(&bin)?;
+    let _lock = lock(&bin)?;
     let exe = dunce::canonicalize(std::env::current_exe()?)?;
     let home = dunce::canonicalize(home)?;
-    let legacy_ps1 = bin.join("launch.ps1");
-    if legacy_ps1.is_file() {
-        let _ = fs::remove_file(legacy_ps1);
-    }
     let shim = format!(
         "@echo off\r\n\"{}\" --home \"{}\" %*\r\nexit /b %ERRORLEVEL%\r\n",
         exe.display().to_string().replace('%', "%%"),
         home.display().to_string().replace('%', "%%")
     );
     for name in ["luma.cmd", "local-assistant.cmd"] {
-        fs::write(bin.join(name), &shim)?;
+        let path = bin.join(name);
+        let replace = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file() && !crate::linked(&meta),
+                    "Expected a regular file at {}",
+                    path.display()
+                );
+                if meta.len() == shim.len() as u64 && fs::read(&path)? == shim.as_bytes() {
+                    continue;
+                }
+                ensure!(
+                    crate::ui::confirm(&format!(
+                        "Replace the existing command at {}?",
+                        path.display()
+                    ))?,
+                    "Installation cancelled"
+                );
+                true
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let mut staged = tempfile::NamedTempFile::new_in(&bin)?;
+        staged.write_all(shim.as_bytes())?;
+        staged.as_file().sync_all()?;
+        if replace {
+            staged.persist(&path)?;
+        } else {
+            staged.persist_noclobber(&path)?;
+        }
     }
     let (env, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey("Environment")?;
     // Read the unexpanded registry data so existing %VARIABLE% entries survive.
-    let old = match env.get_raw_value("Path") {
-        Ok(v) => String::from_utf16_lossy(
-            &v.bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes(*b))
-                .take_while(|n| *n != 0)
-                .collect::<Vec<_>>(),
-        ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+    let (old, path_type) = match env.get_raw_value("Path") {
+        Ok(v) => {
+            ensure!(
+                matches!(v.vtype, REG_SZ | REG_EXPAND_SZ) && v.bytes.len() % 2 == 0,
+                "Unexpected registry type or encoding for the user PATH"
+            );
+            (
+                String::from_utf16(
+                    &v.bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes(*b))
+                        .take_while(|n| *n != 0)
+                        .collect::<Vec<_>>(),
+                )?,
+                v.vtype,
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (String::new(), REG_EXPAND_SZ),
         Err(e) => return Err(e.into()),
     };
     if !old
@@ -587,7 +637,7 @@ fn install_command(home: &Path) -> Result<()> {
         env.set_raw_value(
             "Path",
             &RegValue {
-                vtype: REG_EXPAND_SZ,
+                vtype: path_type,
                 bytes: value,
             },
         )?;

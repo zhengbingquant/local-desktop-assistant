@@ -5,8 +5,38 @@ use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::Command,
+    sync::LazyLock,
 };
 use walkdir::WalkDir;
+
+// Total device memory is stable across model selections in a session.
+static VRAM_MIB: LazyLock<u64> = LazyLock::new(|| {
+    let smi = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("System32/nvidia-smi.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            std::env::var_os("ProgramFiles")
+                .map(|root| PathBuf::from(root).join("NVIDIA Corporation/NVSMI/nvidia-smi.exe"))
+                .filter(|p| p.is_file())
+        });
+    smi.and_then(|exe| {
+        let mut cmd = Command::new(exe);
+        cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        cmd.output().ok()
+    })
+    .and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .max()
+    })
+    .unwrap_or(0)
+});
 
 fn matches_needle(name: &str, needle: &str) -> bool {
     if needle.is_empty() {
@@ -69,8 +99,13 @@ pub fn resolve(home: &Path, target: &str) -> Result<PathBuf> {
     let mut models = discover(home);
     let needle = match target.to_lowercase().as_str() {
         "auto" => String::new(),
-        "uncensored" | "abliterated" | "obliterated" | "heretic" | "dealignai" => "uncensored".into(),
-        "normal" | "standard" | "base" | "ud" => "ud-q4_k_xl".into(),
+        "uncensored" | "abliterated" | "obliterated" | "heretic" | "dealignai" => {
+            "uncensored".into()
+        }
+        "normal" | "standard" | "base" | "ud" => {
+            models.retain(|p| !crate::gguf::is_uncensored_variant(p, ""));
+            "ud-q4_k_xl".into()
+        }
         "qwen4" | "35b" | "a3b" | "qwen35b" => "qwen4-35b-a3b".into(),
         "qwen3" | "qwen3.8" | "3.8" | "qwen27b" => "27b".into(),
         "coder" | "qwen7b" | "qwen2.5" | "qwen2.5-coder" => "7b".into(),
@@ -194,18 +229,27 @@ impl Model {
     }
 
     pub fn inspect(path: PathBuf, opt: &Options) -> Result<Self> {
-        let m = crate::gguf::metadata(&path, None)
+        let metadata = crate::gguf::inspect(&path)
             .with_context(|| format!("Cannot read {}", path.display()))?;
-        let get = |key: &str| m.get(key).unwrap_or(&Value::Null);
+        let get = |key: &str| metadata.fields.get(key).unwrap_or(&Value::Null);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let file_name = path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let mut name = get("general.name").as_str().unwrap_or(&stem).to_owned();
+        let mut name: String = get("general.name")
+            .as_str()
+            .unwrap_or(&stem)
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
         let uncensored = crate::gguf::is_uncensored_variant(&path, &name);
-        if uncensored && !name.to_ascii_lowercase().contains("uncensored") && !name.to_ascii_lowercase().contains("abliterat") {
+        if uncensored
+            && !name.to_ascii_lowercase().contains("uncensored")
+            && !name.to_ascii_lowercase().contains("abliterat")
+        {
             name.push_str(" Uncensored");
         }
         let basename = get("general.basename").as_str().unwrap_or("").trim();
@@ -218,7 +262,10 @@ impl Model {
         if uncensored && !family.contains("uncensored") {
             family.push_str("-uncensored");
         }
-        let arch = get("general.architecture").as_str().unwrap_or("").to_owned();
+        let arch = get("general.architecture")
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
         let template = get("tokenizer.chat_template").as_str().unwrap_or("");
         let reasoning = if !template.is_empty() {
             template.contains("<think>") || template.contains("enable_thinking")
@@ -237,36 +284,10 @@ impl Model {
             .as_u64()
             .unwrap_or(0);
         let quant_info = QuantInfo::detect(get("general.file_type").as_u64(), &file_name);
-        let ple_path = crate::gguf::find_external_ple(&path, &arch);
-        let (core_size_bytes, engram_size_bytes) =
-            crate::gguf::model_byte_breakdown(&path, &arch, ple_path.as_deref());
-        let size = core_size_bytes.saturating_add(engram_size_bytes);
-        let smi = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("System32/nvidia-smi.exe"))
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                std::env::var_os("ProgramFiles")
-                    .map(|root| PathBuf::from(root).join("NVIDIA Corporation/NVSMI/nvidia-smi.exe"))
-                    .filter(|p| p.is_file())
-            });
-        let vram = smi
-            .and_then(|exe| {
-                let mut cmd = Command::new(exe);
-                cmd.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(0x08000000);
-                }
-                cmd.output().ok()
-            })
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter_map(|s| s.trim().parse::<u64>().ok())
-                    .max()
-            })
-            .unwrap_or(0);
+        let ple_path = metadata.ple_path;
+        let core_size_bytes = metadata.core_bytes;
+        let size = core_size_bytes.saturating_add(metadata.engram_bytes);
+        let vram = *VRAM_MIB;
         let resident = core_size_bytes <= vram.saturating_mul(1024 * 1024) * 4 / 5;
         let trained = get(&format!("{arch}.context_length"))
             .as_u64()
@@ -339,11 +360,22 @@ impl Model {
     }
 }
 
-/// Auto-select the best installed GGUF in the active model's family for the requested effort tier.
-pub fn model_for_effort(home: &Path, effort: &str, current: &Model, opt: &Options) -> Option<Model> {
-    let mut family: Vec<Model> = discover(home)
+pub fn installed(home: &Path, opt: &Options) -> Vec<Model> {
+    discover(home)
         .into_iter()
         .filter_map(|p| Model::inspect(p, opt).ok())
+        .collect()
+}
+
+/// Auto-select the best installed GGUF in the active model's family for the requested effort tier.
+pub fn model_for_effort(
+    home: &Path,
+    effort: &str,
+    current: &Model,
+    opt: &Options,
+) -> Option<Model> {
+    let mut family: Vec<Model> = installed(home, opt)
+        .into_iter()
         .filter(|m| m.family == current.family)
         .collect();
     if family.len() <= 1 {

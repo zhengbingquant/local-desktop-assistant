@@ -42,6 +42,10 @@ fn fetch(mut url: Url) -> Result<(String, String)> {
                 && url.port_or_known_default() == Some(443),
             "Only public HTTPS URLs on port 443 are supported"
         );
+        ensure!(
+            crate::ui::confirm(&format!("Send this HTTPS request to {}?", url.as_str()))?,
+            "User declined the web request"
+        );
         let host = url
             .host_str()
             .context("Missing hostname")?
@@ -101,7 +105,7 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
             !q.trim().is_empty() && q.chars().count() <= 500,
             "Invalid query"
         );
-        println!("Searching DuckDuckGo for {}", crate::safe(q));
+        println!("DuckDuckGo search query: {}", crate::safe(q));
         let mut url = Url::parse("https://html.duckduckgo.com/html/")?;
         url.query_pairs_mut().append_pair("q", q);
         let (body, _) = fetch(url)?;
@@ -126,11 +130,20 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
                     .unwrap_or(href.into());
                 hits.push(format!(
                     "{}\n{}\n{}",
-                    a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "),
+                    a.text()
+                        .collect::<String>()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     dest,
                     row.select(&SNIPPETS)
                         .next()
-                        .map(|s| s.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "))
+                        .map(|s| s
+                            .text()
+                            .collect::<String>()
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "))
                         .unwrap_or_default()
                 ));
             }
@@ -145,9 +158,9 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
             hits.join("\n\n")
         });
     }
+    ensure!(name == "open_url", "Unknown web tool");
     let url = crate::workspace::string(args, "url")?;
     ensure!(url.len() <= 2048, "URL too long");
-    println!("Fetching {}", crate::safe(url));
     let (body, kind) = fetch(Url::parse(url)?)?;
     let text = if kind == "text/plain" {
         body
@@ -161,7 +174,13 @@ pub fn run(name: &str, args: &Value) -> Result<String> {
                     (!n.ancestors().filter_map(ElementRef::wrap).any(|e| {
                         matches!(
                             e.value().name(),
-                            "script" | "style" | "noscript" | "svg" | "iframe" | "head" | "template"
+                            "script"
+                                | "style"
+                                | "noscript"
+                                | "svg"
+                                | "iframe"
+                                | "head"
+                                | "template"
                         )
                     }))
                     .then(|| t.text.as_ref())

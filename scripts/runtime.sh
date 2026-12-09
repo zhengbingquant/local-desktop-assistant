@@ -17,7 +17,8 @@ tag=b13023
 
 archive() {
     local name=$1 digest=$2 target=$3 build=$4 file="$runtime/downloads/$1"
-    if ! printf '%s  %s\n' "$digest" "$file" | sha256sum --status -c -; then
+    if [[ ! -f "$file" ]] || ! printf '%s  %s\n' "$digest" "$file" | sha256sum --status -c -; then
+        echo "Downloading $name from GitHub"
         curl -fLsS --retry 5 --retry-all-errors --connect-timeout 20 \
             --continue-at - --output "$file.part" \
             "https://github.com/ggml-org/llama.cpp/releases/download/$build/$name"
@@ -44,7 +45,7 @@ install_runtime() (
     archive "llama-$tag-bin-ubuntu-cuda-13.5-x64.tar.gz" \
         090c3e7d120b3f96553342b9627aee0c911d35546cde52394281a76dfd65db02 "$stage" "$tag"
     archive "cudart-llama-$tag-bin-ubuntu-cuda-13.5-x64.tar.gz" \
-        dcaf53a77192b0a5f313d89ec3467aa9b75729e54dd80f7b1d77eddb02666 "$stage" "$tag"
+        dcaf53a77192b0a5f3e8831d89ec3467aa9b75729e54dd80f7b1d77eddb02666 "$stage" "$tag"
     "$stage/llama-server" --version
     mv -T -- "$stage" "$dest"
     echo "Installed llama.cpp $tag at $dest"
@@ -106,8 +107,31 @@ convert() {
         suffix="-imatrix"
     fi
     local target="$models/Qwen3.8-27B-${quant}${suffix}.gguf"
+    if [[ -e "$target" || -L "$target" ]]; then
+        local receipt digest filename
+        for receipt in "$target.sha256" "$target.sha256.partial"; do
+            if [[ -f "$target" && -f "$receipt" ]] && read -r digest filename <"$receipt" &&
+               [[ "$filename" == "${target##*/}" ]] &&
+               (cd "$models" && printf '%s  %s\n' "$digest" "$filename" | sha256sum --status -c -); then
+                if [[ "$receipt" != "$target.sha256" ]]; then
+                    mv -T -- "$receipt" "$target.sha256"
+                fi
+                echo "$target is verified."
+                return
+            fi
+        done
+        echo "Existing model could not be verified. Move $target before rebuilding." >&2
+        return 1
+    fi
+    if [[ ! -d "$source_dir" ]]; then
+        echo "Run python3 scripts/download.py 27b to fetch the Qwen3.8-27B source." >&2
+        return 1
+    fi
+    # Keep the verified snapshot stable until conversion has finished.
+    exec 8>>"$source_dir/.download.lock"
+    flock --shared 8
     if [[ ! -r "$source_dir/.verified" || "$(<"$source_dir/.verified")" != "$revision" ]]; then
-        echo "Run scripts/download.py to verify the pinned Qwen checkpoint first." >&2
+        echo "Run python3 scripts/download.py 27b to verify the pinned Qwen checkpoint first." >&2
         return 1
     fi
     if [[ ! -x "$runtime/bin/llama-quantize" || ! -x "$runtime/venv/bin/python" || ! -f "$runtime/converter/convert_hf_to_gguf.py" ]]; then
@@ -115,10 +139,6 @@ convert() {
         return 1
     fi
     mkdir -p "$models"
-    if [[ -f "$target" && -r "$target.sha256" ]] && (cd "$models" && sha256sum --status -c "${target##*/}.sha256"); then
-        echo "$target is verified."
-        return
-    fi
     local intermediate="$models/.Qwen3.8-27B-BF16.gguf"
     local threads
     threads=$(lscpu --parse=CORE,SOCKET | sed '/^#/d' | sort -u | wc -l)
@@ -129,15 +149,21 @@ convert() {
         mv -- "$intermediate.partial" "$intermediate"
     fi
     "$runtime/bin/llama-quantize" --max-buffer-size 512 "${extra_args[@]}" "$intermediate" "$target.partial" "$quant" "$threads"
-    mv -- "$target.partial" "$target"
-    (cd "$models" && sha256sum "${target##*/}" >"${target##*/}.sha256.partial")
-    mv -- "$target.sha256.partial" "$target.sha256"
+    local checksum
+    checksum=$(cd "$models" && sha256sum -- "${target##*/}.partial")
+    printf '%s  %s\n' "${checksum%% *}" "${target##*/}" >"$target.sha256.partial"
+    mv -nT -- "$target.partial" "$target"
+    if [[ -e "$target.partial" ]]; then
+        echo "The output path became occupied during conversion: $target" >&2
+        return 1
+    fi
+    mv -T -- "$target.sha256.partial" "$target.sha256"
     rm -- "$intermediate"
     echo "Built and hashed $target"
 }
 
 # Build our researched surgical Qwen4-35B-A3B-Luma-Q4_K_XL (+ Q8_0 Engram) directly from BF16 + imatrix.
-convert_qwen4() {
+convert_qwen4() (
     local bf16_dir="$data/source/Qwen4-35B-A3B-Unsloth-GGUF"
     local bf16="$bf16_dir/Qwen4-35B-A3B-BF16-00001-of-00003.gguf"
     local imatrix="$bf16_dir/imatrix_unsloth.gguf_file"
@@ -147,13 +173,23 @@ convert_qwen4() {
         echo "Run scripts/runtime.sh install first to install llama.cpp $tag." >&2
         return 1
     fi
-    if [[ ! -f "$bf16" || ! -f "$imatrix" ]]; then
-        echo "Place verified Qwen4-35B-A3B-BF16 shards and imatrix_unsloth.gguf_file in $bf16_dir first." >&2
+    local input
+    for input in "$bf16_dir"/Qwen4-35B-A3B-BF16-0000{1,2,3}-of-00003.gguf "$imatrix"; do
+        if [[ ! -f "$input" ]]; then
+            echo "Missing conversion input: $input" >&2
+            return 1
+        fi
+    done
+    if [[ -e "$out_dir" || -L "$out_dir" ]]; then
+        echo "Output already exists. Move $out_dir before rebuilding." >&2
         return 1
     fi
-    local recipe
-    recipe=$(mktemp)
-    trap 'rm -f -- "$recipe"' RETURN
+    # Publish all shards together so the model picker cannot select a partial build.
+    mkdir -p -- "${out_dir%/*}"
+    local stage recipe
+    stage=$(mktemp -d "${out_dir%/*}/.convert.XXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    recipe="$stage/tensor-types.txt"
     cat >"$recipe" <<'REC'
 ple_conv1d\.weight=f32
 ssm_beta_alpha\.weight=bf16
@@ -168,8 +204,8 @@ nextn\.hc_head_down\.weight=bf16
 nextn\.hc_head_up\.weight=bf16
 output_hc_down\.weight=bf16
 output_hc_up\.weight=bf16
-token_embd\.weight=q6_k
-output\.weight=q8_0
+^token_embd\.weight$=q6_k
+^output\.weight$=q8_0
 attn_qkv_gate\.weight=q8_0
 ssm_out\.weight=q8_0
 attn_q\.weight=q8_0
@@ -195,12 +231,13 @@ REC
     done
     local threads
     threads=$(nproc)
-    mkdir -p "$out_dir"
     "$quantizer" --keep-split --max-buffer-size 2048 --imatrix "$imatrix" \
         --tensor-type-file "$recipe" --override-kv general.quantized_by=str:Luma \
-        "$bf16" "$out_dir/Qwen4-35B-A3B-Luma-Q4_K_XL.gguf" Q4_K_M "$threads"
+        "$bf16" "$stage/Qwen4-35B-A3B-Luma-Q4_K_XL.gguf" Q4_K_M "$threads"
+    rm -- "$recipe"
+    mv -T -- "$stage" "$out_dir"
     echo "Built surgical Qwen4-35B-A3B-Luma-Q4_K_XL in $out_dir"
-}
+)
 
 mkdir -p "$runtime"
 exec 9>"$runtime/.install.lock"

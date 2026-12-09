@@ -143,6 +143,26 @@ fn trim_param_value<'a>(name: &str, raw: &'a str) -> &'a str {
         raw.trim()
     }
 }
+// Inline reasoning can contain examples and abandoned tool calls. Keep those spans
+// out of every text fallback, including code-fence file creation.
+fn reasoning_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?think>").unwrap());
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for marker in MARKER.find_iter(text) {
+        if marker.as_str() == "<think>" {
+            if depth == 0 { start = marker.start(); }
+            depth += 1;
+        } else if depth > 0 {
+            depth -= 1;
+            if depth == 0 { spans.push(start..marker.end()); }
+        }
+    }
+    if depth > 0 { spans.push(start..text.len()); }
+    spans
+}
+
 pub fn legacy(
     m: &mut Value,
     allowed: &HashSet<&str>,
@@ -153,6 +173,8 @@ pub fn legacy(
         return;
     }
     let s = content(m);
+    let hidden = reasoning_spans(s);
+    let visible = |offset: usize| !hidden.iter().any(|range| range.contains(&offset));
     let mut calls = Vec::new();
     let mut spans = Vec::new();
     let fence_spans: Vec<_> = FENCE
@@ -160,6 +182,13 @@ pub fn legacy(
         .filter_map(|c| c.get(0).map(|m| (m.range(), c[1].trim().to_owned(), c.get(2).unwrap().range())))
         .collect();
     for c in XML.captures_iter(s) {
+        let offset = c.get(0).unwrap().start();
+        if !visible(offset) || fence_spans.iter().any(|(r, lang, body)| {
+            r.contains(&offset) && (!matches!(lang.as_str(), "" | "xml" | "tool_call" | "json")
+                || !s[body.clone()].trim_start().starts_with("<tool_call>"))
+        }) {
+            continue;
+        }
         let before = calls.len();
         if let Ok(v) = serde_json::from_str(&c[1]) {
             payload(&v, allowed, &mut calls);
@@ -192,6 +221,7 @@ pub fn legacy(
         }
     }
     for (full, lang, body_range) in &fence_spans {
+        if !visible(full.start) { continue; }
         if spans.iter().any(|r| r.start >= full.start && r.end <= full.end) {
             // If an XML tool call was already extracted from inside this fence and nothing else remains,
             // strip the empty fence wrapper too.
@@ -219,7 +249,7 @@ pub fn legacy(
     }
     for c in INLINE.captures_iter(s) {
         let start = c.get(0).unwrap().start();
-        if !allowed.contains(&c[1])
+        if !visible(start) || !allowed.contains(&c[1])
             || spans.iter().any(|r| r.contains(&start))
             || fence_spans.iter().any(|(r, _, _)| r.contains(&start))
         {
@@ -257,7 +287,7 @@ pub fn legacy(
             && let Some(&p) = paths.iter().next()
             && ws.path(p).is_ok_and(|p| !p.exists())
         {
-            let mut fences = FENCE.captures_iter(s);
+            let mut fences = FENCE.captures_iter(s).filter(|c| visible(c.get(0).unwrap().start()));
             if let Some(c) = fences.next()
                 && fences.next().is_none()
             {
@@ -276,7 +306,7 @@ pub fn legacy(
                 if canonical == ext {
                     calls.push(call(
                         "write_file",
-                        &json!({"path":p,"content":format!("{}\n",c[2].trim_end())}),
+                        &json!({"path":p,"content":&c[2]}),
                     ));
                     spans.push(c.get(0).unwrap().range());
                 }
@@ -318,7 +348,7 @@ pub fn compact(msgs: &mut Vec<Value>, target: usize) -> bool {
         let mut notes = Vec::new();
         for m in &msgs[..start] {
             let role = m["role"].as_str().unwrap_or("");
-            if role == "user" || role == "assistant" && !content(m).is_empty() {
+            if matches!(role, "user" | "assistant") && !content(m).is_empty() {
                 notes.push(format!(
                     "{role}: {}",
                     clip(

@@ -119,7 +119,14 @@ impl Changes {
         self.0.keys()
     }
 
-    pub fn apply(self, root: &Path) -> Result<()> {
+    pub fn rollback(mut self, root: &Path) -> Result<()> {
+        for change in self.0.values_mut() {
+            std::mem::swap(&mut change.current, &mut change.restored);
+        }
+        self.apply(root)
+    }
+
+    pub fn apply(&self, root: &Path) -> Result<()> {
         for (path, change) in &self.0 {
             let relative = path
                 .strip_prefix(root)?

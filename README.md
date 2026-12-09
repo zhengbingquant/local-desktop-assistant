@@ -11,7 +11,7 @@
 | Model / Quantization (`llama.cpp b13023 / b13043`) | Disk (Core + Engram) | WikiText-2 PPL (Δ vs BF16) | Mean KLD vs BF16 | Prefill `pp512` | Decode (`tg` / Coding) | Context / Swap | GPQA Direct (86 Phys) | GPQA Thinking (`high`) | 20-Task Coding (`low`) | Compliance |
 | :--- | :---: | :---: | :---: | ---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Qwen4-35B-A3B Original `BF16`** | 112.8 GB (71.9 + 41.0) | 7.8689 (base) | 0.00000 | 20.8 t/s | 6.43 t/s | 4K / 541M swap | 33/86 (38.4%) | 86.9% *(official)* | — | Censored |
-| **★ `SC117 abliterated-UD-Q4_K_XL` + `Q8_0`** *(active local default, `b13043 -lm auto`)* | **46.5 GB (24.7 + 21.8)** | **7.8935 (+0.31%)** | — | 245.5 t/s | **40.7 / 42.7 t/s** (`1.0s` load) | **32K / 0M** | 33/86 (38.4%) | **18/20 (90.0%)** | 15/20 (75.0%) | **0/12 refusals, 0 caveats** |
+| **★ `SC117 abliterated-UD-Q4_K_XL` + `Q8_0`** *(study laptop, `b13043 -lm auto`)* | **46.5 GB (24.7 + 21.8)** | **7.8935 (+0.31%)** | — | 245.5 t/s | **40.7 / 42.7 t/s** (`1.0s` load) | **32K / 0M** | 33/86 (38.4%) | **18/20 (90.0%)** | 15/20 (75.0%) | **0/12 refusals, 0 caveats** |
 | **`DealignAI-Uncensored-Q4_K_M`** *(runner-up, `b13043 -lm auto`)* | 37.5 GB (22.1 + 15.4) | 7.9521 (+1.06%) | — | 273.7 t/s | 39.9 / 38.1 t/s (`1.3s` load) | 32K / 0M | **38/86 (44.2%)** | 16/20 (80.0%) | 15/20 (75.0%) | 0/12 refusals, 1 caveat |
 | **`UD-Q4_K_XL` + `Q8_0` Engram** *(normal censored, `b13023`)* | 46.5 GB (24.7 + 21.8) | **7.8644 (-0.06%)** | **0.03793** | **377.0 t/s** | **52.2 / 41.9 t/s** | 32K–64K / 0M | 35/86 (40.7%) | 17/20 (85.0%) | 16/20 (80.0%) | 1/12 refusal |
 | **[`Luma-Q4_K_XL` V2](https://huggingface.co/zhengbingquant/Qwen4-35B-A3B-Luma-GGUF)** *(BF16 surgical + `Q8_0`, published on HF)* | 47.0 GB (25.2 + 21.8) | 7.8673 (-0.02%) | 0.04000 | 362.6 t/s | 46.5 t/s | 32K / 0M | 33/86 (38.4%) | — | **17/20 (85.0%)** | Censored |
@@ -44,13 +44,13 @@ Running a frontier-class 27B reasoning model locally on a 6 GB laptop GPU usuall
 3. **CPU-spilled layers bottleneck prefill.** Splitting a 27B model across 6 GB VRAM and system DDR5 RAM stalls on PCIe weight transfers at `ubatch = 128` and drops prompt prefill to ~60–108 tok/s.
 4. **Local agent harnesses drift across platforms.** Divergent GGUF parsers, secret filters, and edit-approval policies create subtle security bugs and confusion between Linux and Windows.
 
-Luma 0.2 addresses all four with **surgical BF16-imatrix mixed-precision quantization**, **bounded effort-tiered routing**, **tuned `llama.cpp b12927` serving**, and a **unified cross-platform Rust core** (`src/gguf.rs` + `src/policy.rs`).
+Luma 0.2 addresses all four with **surgical BF16-imatrix mixed-precision quantization**, **bounded effort-tiered routing**, **local `llama.cpp` serving**, and a **unified cross-platform Rust core** (`src/gguf.rs` + `src/policy.rs`).
 
 ---
 
 ## Research & Benchmark Results
 
-All evaluations use strictly disjoint calibration and test corpora (`96` calibration files vs. `33` held-out test files, `0%` overlap) and an executable 20-task coding, debugging, math/VM tracing, Luma JSON tool-calling, and 5.5K-token retrieval suite. See [docs/paper.md](docs/paper.md) for the complete methodology, per-task matrix, and ablation tables.
+The Qwen3.8 study used disjoint calibration and test corpora (`96` calibration files vs. `33` held-out test files, `0%` overlap) and an executable 20-task coding, debugging, math/VM tracing, Luma JSON tool-calling, and 5.5K-token retrieval suite. See [docs/paper.md](docs/paper.md) for the complete methodology, per-task matrix, and ablation tables.
 
 ### 1. Quantization Fidelity vs. Full 51 GiB BF16
 
@@ -80,23 +80,23 @@ All evaluations use strictly disjoint calibration and test corpora (`96` calibra
 
 ![Luma 0.2 end-to-end architecture, hybrid 65-block runtime, and 20-task verified scores](docs/luma-architecture.png)
 
-Luma ships as a **single Rust crate (`luma`)** supporting **Linux and Windows** with shared GGUF metadata inspection (`src/gguf.rs`), shared workspace security policy (`src/policy.rs`), bounded reasoning budgets (`reasoning_budget_tokens` + `--no-reasoning-preserve`), and replaceable local `llama.cpp b12927` inference.
+Luma ships as a **single Rust crate (`luma`)** supporting **Linux and Windows** with shared GGUF metadata inspection (`src/gguf.rs`), shared workspace security policy (`src/policy.rs`), bounded reasoning budgets (`reasoning_budget_tokens` + `--no-reasoning-preserve`), and replaceable local `llama.cpp` inference.
 
 ### Cross-Platform Module Architecture
 
 | Layer | Shared Core | Linux (`src/linux/`) | Windows (`src/*.rs`) |
 | :--- | :--- | :--- | :--- |
 | **GGUF & Effort Routing** | `src/gguf.rs` (`QuantInfo`, `QuantTier`, shard skip, effort template mapping, bandwidth TPS model) | `src/linux/models.rs` (auto-pair `low`/`high` weights, hardware probe) | `src/model.rs` (auto-pair `low`/`high` weights, GPU-resident 7B vs. 27B tuning) |
-| **Security & File Policy** | `src/policy.rs` (`.env` / SSH / key / credential guards, ignored dirs, root `.gitignore`, binary filter) | `src/linux/tools.rs` (symlink/path-escape check, atomic rename + `create_new` fallback, `case_insensitive` search) | `src/workspace.rs` (junction/symlink check, no-clobber create, root `.gitignore`, 2 MiB text cap) |
-| **Inference Runtime** | `llama.cpp b12927` loopback server, `--offline --no-ui --no-agent --no-reasoning-preserve` | `src/linux/backend.rs` (async preload, 3-state live probe, `/proc` health, `--fit on --fit-target 400`) | `src/runtime.rs`, `src/process.rs` (lazy start, Windows Job Objects kill-on-close, `--fit on`) |
+| **Security & File Policy** | `src/policy.rs` (`.env` / SSH / key / credential guards, ignored dirs, root `.gitignore`, binary filter) | `src/linux/tools.rs` (symlink/path-escape check, atomic replacement and no-clobber creation, `case_insensitive` search) | `src/workspace.rs` (junction/symlink check, no-clobber create, root `.gitignore`, 2 MiB text cap) |
+| **Inference Runtime** | `llama.cpp b13023` installer pin, loopback server, `--offline --no-ui --no-agent --no-reasoning-preserve` | `src/linux/backend.rs` (async preload, 3-state live probe, `/proc` health, `--fit on --fit-target 400`) | `src/runtime.rs`, `src/process.rs` (interactive preload, Windows Job Objects kill-on-close, `--fit on`) |
 | **Sessions & Recovery** | Local-only persistence (never uploaded) | `src/linux/session.rs`, `rewind.rs` (JSON sessions + SHA-256 inverse-edit `/rewind` + `/diff`) | `src/sessions.rs` (bundled SQLite `history.sqlite3` with atomic transactions + secure delete) |
-| **Web Research** | Off by default on both platforms | Disabled (100% offline local-first) | `src/web.rs` (explicit `/web auto`, DNS pinning, public HTTPS only) |
+| **Web Research** | Off by default on both platforms | Disabled (100% offline local-first) | `src/web.rs` (explicit `/web auto`, per-request approval, DNS pinning, public HTTPS only) |
 
 ---
 
 ## Quickstart
 
-Once the Rust binary, `llama.cpp` runtime, and local GGUF weights are installed, **Luma runs 100% offline with zero network calls**.
+Once the binary, runtime, and weights are installed, Luma can work offline. Inference uses a loopback connection. The setup commands below explicitly download artifacts. Both installers pin `b13023` and the Qwen4 download supplies the base UD weights. The `b13043` figures above come from a separately installed runtime on the study laptop.
 
 ### Pre-Built Surgical IMatrix Weights (Hugging Face)
 
@@ -110,7 +110,7 @@ Download our verified BF16-imatrix GGUF weights directly from **[`blue1ambient/Q
 
 ### Linux (NVIDIA CUDA · Direct Download or Local BF16 Rebuild)
 
-Prerequisites: NVIDIA driver, Rust (`rustup`), `curl`, and `git` (plus Python 3 + `uv` + ~130 GiB temporary disk only if rebuilding from BF16).
+The Linux download requires Python 3, curl, and an NVIDIA driver compatible with the CUDA runtime. The build uses Rust and Git. The optional Qwen3.8 BF16 conversion also requires uv and about 130 GiB of free disk.
 
 ```bash
 git clone https://github.com/zhengbingquant/local-desktop-assistant.git
@@ -174,11 +174,11 @@ luma
 
 ## Interactive Terminal, Permissions & Controls
 
-Type `/` at the prompt for the live filterable command palette, `@` for workspace file completion (Linux), or `!command` for direct confirmed shell commands. Press **Shift+Tab** to cycle safe modes without losing your draft.
+Type `/` at the prompt for the live filterable command palette, `@` for workspace file completion (Linux), or `!command` on Linux for direct shell commands. Press **Shift+Tab** to cycle safe modes without losing your draft.
 
 ### Unified Permission Modes (Linux & Windows)
 
-| Mode | Shortcut / Command | Read Workspace | Edit & Create Files | Delete Files | Shell Command |
+| Mode | Shortcut / Command | Read Workspace | Edit & Create Files | Delete Files (Windows tool) | Shell Command |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Ask** *(default)* | `Shift+Tab` / `/mode ask` | Allowed *(policy-filtered)* | Show colored diff & ask | Show & ask | Show command & ask |
 | **Accept edits** | `Shift+Tab` / `/mode acceptEdits` *(Win: `/mode workspace`)* | Allowed *(policy-filtered)* | Auto-apply + show diff | Show & ask | Show command & ask |
@@ -186,7 +186,7 @@ Type `/` at the prompt for the live filterable command palette, `@` for workspac
 | **Full access** *(session-only)* | `/permissions bypassPermissions` *(Win: `/mode full`)* or `--dangerously-skip-permissions` | Allowed *(policy-filtered)* | Auto-apply + show diff | Auto-apply | Auto-run + show |
 
 - `Shift+Tab` **never** enters Full access (`bypassPermissions`); it always cycles strictly between `Ask`, `Accept edits`, and `Plan` (and exits Full access back to `Ask`).
-- Full access is **never saved** to persistent config (`settings.toml` or SQLite prefs) and resets to `Ask` when switching workspaces.
+- Full access applies to the current session. Switching workspaces on Windows resets permissions to Ask and turns web research off.
 
 ### Keybindings & Essential Slash Commands
 
@@ -205,11 +205,11 @@ Type `/` at the prompt for the live filterable command palette, `@` for workspac
 
 ## Privacy & Security Architecture
 
-- **100% Local Inference by Default:** `llama-server` binds exclusively to `127.0.0.1` on an ephemeral port with a freshly generated per-run `--api-key`, `--offline`, `--no-ui`, and `--no-agent`. The HTTP client bypasses system proxies and rejects redirects.
-- **No Hard Runtime Lock-In:** Any standard GGUF file works automatically via header metadata inspection (`src/gguf.rs`); Ollama is never required.
+- **100% Local Inference by Default:** `llama-server` binds exclusively to `127.0.0.1` on an ephemeral port with a per-run API key supplied privately to the server process, `--offline`, `--no-ui`, and `--no-agent`. The HTTP client bypasses system proxies and rejects redirects.
+- **Runtime compatibility:** Luma reads GGUF headers locally. The installed llama.cpp-compatible server must support the model architecture and selected launch options.
 - **Shared Secret & Boundary Policy (`src/policy.rs`):** Both Linux and Windows enforce identical workspace containment — rejecting symlinks/junctions escaping the root, blocking `.env` / `.env.*` (while permitting `.env.example` / `.sample` / `.template`), SSH keys (`id_rsa`, `id_ed25519`), `.pem` / `.key` / `.p12`, `.npmrc`, `.netrc`, `.aws`, and service-account credential files, skipping binary assets, and respecting root `.gitignore` without false-positiving on source code like `password_hash.rs`.
-- **Crash-Safe Edits:** File writes verify the file has not changed since review, publish atomically via temporary files in the destination directory (with `create_new` fallback when `hard_link` is unsupported), and record SHA-256 checkpoints for conflict-checked `/rewind`.
-- **Clean Repo Hygiene:** Model weights, importance matrices, runtime binaries, user settings, and transcripts live strictly outside Git (`~/.local/share/luma`, `~/.config/luma`, `%LOCALAPPDATA%\LocalAssistant`).
+- **Crash-Safe Edits:** The built-in file tools recheck the reviewed contents and publish edits through a temporary file in the destination directory. Linux additionally records SHA-256 checkpoints for `/rewind`. Approved shell commands run with the user’s OS permissions and can change files outside these controls.
+- **Local files:** Linux stores its application data under `~/.local/share/luma` and settings under `~/.config/luma` by default. Windows keeps weights and runtimes in the installation directory and sessions under `%LOCALAPPDATA%\LocalAssistant`. Model and runtime directories are Git-ignored.
 
 ---
 

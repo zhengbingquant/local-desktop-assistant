@@ -66,7 +66,7 @@ All quantized variants were evaluated on this exact machine against saved Origin
 - **Official vs. Local GPQA Diamond**:
   - Alibaba official BF16 GPQA Diamond (thinking enabled): `Qwen4-35B-A3B` = **`86.9%`**, `Qwen3.8-27B` = **`89.2%`** (while `Qwen4-35B-A3B` dominates coding/agentic benchmarks: DeepSWE v1.1 **`61.8` vs `42.2`**, Terminal Bench 4.1 **`21.2` vs `5.6`**, NL2Repo **`51.7` vs `42.3`**, APEX Agents **`59.0` vs `47.5`**).
   - Our local `Qwen4-35B-A3B` (`UD-Q4_K_XL + Q8_0` Engram, `effort=high`, `reasoning_budget=6144`, `n=20` stratified across Physics/Chemistry/Biology) scored **`17/20 (85.0%)`** (`95% Wilson CI: [64.0%, 94.8%]`, `0` invalid, `9/10` Physics, `5/6` Chemistry, `3/4` Biology) at `39.7 tok/s` average decode — tracking within `-1.9 pp` of the official `86.9%` BF16 benchmark!
-  - On direct no-thinking GPQA Physics (`effort=off`, 86 items), Original `BF16` `Qwen4-35B-A3B` (`33/86 = 38.37%`) and our quantized `Qwen4-35B-A3B` (`35/86 = 40.70%` `UD+Q8`, `33/86 = 38.37%` `Luma V2`) match identically — whereas dense `Qwen3.8-27B` scores `49/86 (56.98%)` without thinking because all 27B params run on every single forward pass. Thus Luma defaults `Qwen4-35B-A3B` to thinking enabled (`effort=low` / `medium -> high` / `high -> xhigh`), where its 3B-active MoE speed delivers frontier reasoning in a fraction of the wall-clock time.
+  - On the 86 direct-answer GPQA Physics items, the Qwen4 BF16 reference and Luma V2 each scored `33/86 (38.37%)`. UD+Q8 scored `35/86 (40.70%)` and Qwen3.8-27B scored `49/86 (56.98%)`.
 
 ## Abliterated / Uncensored Companion: `DealignAI-Uncensored-Q4_K_M` vs. Normal `UD-Q4_K_XL + Q8_0`
 

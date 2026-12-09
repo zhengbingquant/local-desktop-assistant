@@ -89,6 +89,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS chats_by_time ON chats(saved_ns DESC,id);
             CREATE INDEX IF NOT EXISTS chats_by_workspace ON chats(workspace_key,saved_ns DESC,id);
             CREATE TABLE IF NOT EXISTS active(workspace_key TEXT PRIMARY KEY,chat_id TEXT);
+            CREATE TABLE IF NOT EXISTS legacy_imports(id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS prefs(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
         let mut store = Self { db, dir };
         for e in fs::read_dir(&store.dir)? {
@@ -118,15 +119,24 @@ impl Store {
         }
     }
     fn import_one(&mut self, path: &Path, ws: Option<&Path>) -> Result<()> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let before = fs::symlink_metadata(path)?;
         ensure!(
             before.is_file() && !crate::linked(&before),
             "linked files are skipped"
         );
         let raw = fs::read(path)?;
+        let mut hash = Sha256::new();
+        hash.update(path.to_string_lossy().as_bytes());
+        hash.update([0]);
+        hash.update(&raw);
+        let id = format!("{:x}", hash.finalize());
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM legacy_imports WHERE id=?)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(());
+        }
         let data: Value =
             serde_json::from_slice(raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw))?;
         let workspace = ws
@@ -136,17 +146,18 @@ impl Store {
         let raw_msgs = data["messages"].as_array().context("messages missing")?;
         let msgs = crate::history::clean(raw_msgs.clone());
         ensure!(msgs.iter().any(|m| m["role"] == "user"), "no user message");
-        let mut hash = Sha256::new();
-        hash.update(path.to_string_lossy().as_bytes());
-        hash.update([0]);
-        hash.update(&raw);
-        let id = format!("{:x}", hash.finalize());
         let saved = data["saved_at"]
             .as_str()
             .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
             .and_then(|d| Local.from_local_datetime(&d).earliest())
             .and_then(|d| d.timestamp_nanos_opt())
             .unwrap_or(stamp(before.modified()?));
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("INSERT OR IGNORE INTO legacy_imports VALUES(?)", [&id])? == 0 {
+            return Ok(());
+        }
         tx.execute(
             "INSERT OR IGNORE INTO chats VALUES(?,?,?,?,1,?,?,?,?)",
             params![
@@ -167,13 +178,6 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        if fs::symlink_metadata(path).is_ok_and(|m| {
-            !crate::linked(&m)
-                && m.len() == before.len()
-                && m.modified().ok() == before.modified().ok()
-        }) {
-            fs::remove_file(path)?;
-        }
         Ok(())
     }
     pub fn list(&self) -> Result<Vec<Entry>> {
@@ -258,7 +262,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let updated = if let Some(id) = &chat.id {
-            let n=tx.execute("UPDATE chats SET saved_ns=?,message_count=?,model=?,messages=?,revision=revision+1 WHERE workspace_key=? AND id=? AND revision=?",params![now,chat.messages.len(),model,body,k,id,chat.revision])?;
+            let n=tx.execute("UPDATE chats SET saved_ns=?,message_count=?,model=?,messages=?,preview=?,revision=revision+1 WHERE workspace_key=? AND id=? AND revision=?",params![now,chat.messages.len(),model,body,preview(&chat.messages),k,id,chat.revision])?;
             if n == 0
                 && !explicit
                 && !tx.query_row("SELECT EXISTS(SELECT 1 FROM chats WHERE id=?)", [id], |r| {

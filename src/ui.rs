@@ -37,7 +37,9 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/exit", "Close Luma"),
 ];
 pub fn interactive() -> bool {
-    io::stdin().is_terminal() && io::stdout().is_terminal()
+    io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && !std::env::var("TERM").is_ok_and(|v| v == "dumb")
 }
 fn paint(s: &str, color: &str) -> String {
     if interactive() && std::env::var_os("NO_COLOR").is_none() {
@@ -51,6 +53,9 @@ pub fn accent(s: &str) -> String {
 }
 pub fn muted(s: &str) -> String {
     paint(s, "38;5;245")
+}
+pub fn warning(s: &str) -> String {
+    paint(s, "1;31")
 }
 pub fn dim_italic(s: &str) -> String {
     paint(s, "2;3;38;5;245")
@@ -68,6 +73,13 @@ pub fn help() {
     );
 }
 pub fn confirm(prompt: &str) -> Result<bool> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        eprintln!(
+            "Confirmation requires an interactive terminal. Skipped: {}",
+            safe(prompt)
+        );
+        return Ok(false);
+    }
     print!("{} {} [y/N] ", accent("?"), safe(prompt));
     io::stdout().flush()?;
     let mut s = String::new();
@@ -336,7 +348,12 @@ pub fn prompt(
                 rows += 1;
             }
         }
-        write!(out, "\r\n{}\r\n{}", muted(&"─".repeat(w)), muted(&status))?;
+        let status = if *mode == Mode::Full {
+            warning(&status)
+        } else {
+            muted(&status)
+        };
+        write!(out, "\r\n{}\r\n{status}", muted(&"─".repeat(w)))?;
         rows += 2;
         let col: usize = buf[start..cursor]
             .iter()

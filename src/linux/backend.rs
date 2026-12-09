@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::Read,
@@ -13,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use crate::models::{HardwareProfile, ModelInfo};
@@ -34,25 +33,15 @@ fn pid_dead(pid: u32) -> bool {
         .is_some_and(|state| matches!(state, b'Z' | b'X' | b'x'))
 }
 
-fn generate_api_key() -> String {
+fn generate_api_key() -> Result<String> {
     let mut bytes = [0u8; 24];
-    if File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok()
-    {
-        return bytes.iter().map(|b| format!("{b:02x}")).collect();
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let digest = Sha256::digest(format!("{}-{nanos}", std::process::id()).as_bytes());
-    format!("{digest:x}")
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub struct Backend {
     pub base: String,
     pub api_key: String,
-    origin: String,
     model_path: PathBuf,
     model_name: String,
     quant_label: String,
@@ -115,7 +104,7 @@ impl Backend {
         let socket = TcpListener::bind(("127.0.0.1", 0))?;
         let port = socket.local_addr()?.port();
         let origin = format!("http://127.0.0.1:{port}");
-        let api_key = generate_api_key();
+        let api_key = generate_api_key().context("Could not generate the local server API key")?;
         let log_path = dir.join("server.log");
         let log = OpenOptions::new()
             .create(true)
@@ -133,7 +122,7 @@ impl Backend {
         // and --batch-size 2048 maximizes prompt prefill throughput.
         let logical = std::thread::available_parallelism().map_or(8, usize::from);
         let decode_threads = if model.is_moe() {
-            s.threads.min((logical / 2).max(4) as u16)
+            s.threads.min((logical / 2).clamp(1, u16::MAX as usize) as u16)
         } else {
             s.threads
         };
@@ -160,8 +149,6 @@ impl Backend {
             "127.0.0.1",
             "--port",
             &port.to_string(),
-            "--api-key",
-            &api_key,
             "--parallel",
             "1",
             "--jinja",
@@ -188,6 +175,7 @@ impl Backend {
             "--cache-type-v",
             kv_cache,
         ])
+        .env("LLAMA_API_KEY", &api_key)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -242,9 +230,6 @@ impl Backend {
             } else {
                 s.draft_tokens
             };
-            if let Some(draft) = &model.draft_path {
-                cmd.arg("--model-draft").arg(draft);
-            }
             cmd.args([
                 "--spec-type",
                 "draft-mtp",
@@ -280,6 +265,7 @@ impl Backend {
         let probe = thread::spawn(move || {
             let Ok(client) = Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_millis(800))
                 .build()
             else {
@@ -313,7 +299,6 @@ impl Backend {
         Ok(Self {
             base: format!("{origin}/v1"),
             api_key,
-            origin,
             model_path: model.path.clone(),
             model_name: model.name.clone(),
             quant_label: model.quant.label.clone(),
@@ -344,10 +329,6 @@ impl Backend {
             "Loading {} ({} · {} KV)…",
             self.model_name, self.quant_label, self.kv_cache
         ));
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(2))
-            .build()?;
         let guard = crate::interrupt::Inference::watch(self.pid())?;
         loop {
             if guard.cancelled() {
@@ -364,19 +345,12 @@ impl Backend {
             if self.is_ready() {
                 break;
             }
-            if let Ok(response) = client
-                .get(format!("{}/health", self.origin))
-                .bearer_auth(&self.api_key)
-                .send()
-                && response.status().is_success()
+            if self.state.load(Ordering::Acquire) == STATE_FAILED
+                || self.started.elapsed() > Duration::from_secs(240)
             {
-                self.state.store(STATE_READY, Ordering::Release);
-                break;
-            }
-            if self.started.elapsed() > Duration::from_secs(240) {
                 spinner.clear();
                 bail!(
-                    "Model startup timed out. See {}",
+                    "Model failed its startup health check. See {}",
                     self.log_path.display()
                 );
             }

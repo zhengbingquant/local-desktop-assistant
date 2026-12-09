@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
 };
 
@@ -99,34 +99,152 @@ fn skip_value(r: &mut Header, kind: u32) -> Result<()> {
     }
     Ok(())
 }
-pub fn metadata(path: &Path, only: Option<&str>) -> Result<HashMap<String, Value>> {
-    let mut r = BufReader::with_capacity(64 * 1024, File::open(path)?);
+pub struct ModelMetadata {
+    pub fields: HashMap<String, Value>,
+    pub ple_path: Option<PathBuf>,
+    pub core_bytes: u64,
+    pub engram_bytes: u64,
+}
+
+fn read_header(r: &mut Header) -> Result<(u64, u64)> {
     ensure!(
-        bytes::<4>(&mut r)? == *b"GGUF" && (2..=3).contains(&word(&mut r)?),
+        bytes::<4>(r)? == *b"GGUF" && (2..=3).contains(&word(r)?),
         "Unsupported GGUF header"
     );
-    let _tensors = length(&mut r)?;
-    let count = length(&mut r)?;
+    let tensors = length(r)?;
+    let count = length(r)?;
     ensure!(count <= 100_000, "Invalid GGUF metadata count");
+    Ok((tensors, count))
+}
+
+fn download_in_progress(path: &Path) -> bool {
+    let mut marker = path.as_os_str().to_os_string();
+    marker.push(".aria2");
+    Path::new(&marker).exists()
+}
+
+pub fn inspect(path: &Path) -> Result<ModelMetadata> {
+    let filename = path
+        .file_name()
+        .context("Missing model filename")?
+        .to_string_lossy();
+    ensure!(
+        !is_secondary_shard(&filename.to_ascii_lowercase()),
+        "Select the first GGUF shard"
+    );
+    ensure!(
+        path.is_file() && !download_in_progress(path),
+        "Choose a completed model file"
+    );
+    let mut r = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let (tensors, count) = read_header(&mut r)?;
     let mut fields = HashMap::new();
     for _ in 0..count {
         let key = string(&mut r)?;
         let kind = word(&mut r)?;
-        if let Some(target) = only {
-            if key == target {
-                let v = value(&mut r, kind)?;
-                fields.insert(key, v);
-                break;
-            }
-            skip_value(&mut r, kind)?;
-        } else {
+        if matches!(
+            key.as_str(),
+            "general.name"
+                | "general.architecture"
+                | "general.basename"
+                | "general.size_label"
+                | "general.file_type"
+                | "general.sampling.temp"
+                | "general.sampling.top_p"
+                | "general.sampling.top_k"
+                | "tokenizer.chat_template"
+        ) || key.rsplit_once('.').is_some_and(|(_, suffix)| {
+            matches!(
+                suffix,
+                "context_length"
+                    | "block_count"
+                    | "expert_count"
+                    | "expert_used_count"
+                    | "nextn_predict_layers"
+            )
+        }) {
             let v = value(&mut r, kind)?;
             if !v.is_null() {
                 fields.insert(key, v);
             }
+        } else {
+            skip_value(&mut r, kind)?;
         }
     }
-    Ok(fields)
+    let mut total = r.get_ref().metadata()?.len();
+    ensure!(r.stream_position()? <= total, "Truncated GGUF metadata");
+    let has_engram = fields.get("general.architecture").and_then(Value::as_str) == Some("qwen4exp");
+    let mut embedded = if has_engram {
+        engram_tensor(&mut r, tensors)?
+    } else {
+        None
+    };
+    let split = split_shard_info(path);
+    let use_embedded = split.is_none()
+        && embedded.is_some_and(|(_, ty)| matches!(ty, 0 | 1 | 7 | 8 | 9 | 14 | 15 | 30));
+    let ple_path = if has_engram && !use_embedded {
+        find_external_ple(path)
+    } else {
+        None
+    };
+    if let Some((prefix, shards)) = &split {
+        let dir = path.parent().context("Missing model directory")?;
+        for idx in 2..=*shards {
+            let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("gguf");
+            let shard = dir.join(format!("{prefix}-{idx:05}-of-{shards:05}.{extension}"));
+            ensure!(
+                !download_in_progress(&shard),
+                "Shard download in progress: {}",
+                shard.display()
+            );
+            let len = match fs::metadata(&shard) {
+                Ok(meta) => {
+                    ensure!(
+                        meta.is_file() && meta.len() > 0,
+                        "Invalid GGUF shard: {}",
+                        shard.display()
+                    );
+                    meta.len()
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && ple_path.is_some()
+                        && idx == *shards =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Cannot read shard {}", shard.display()));
+                }
+            };
+            total = total.checked_add(len).context("GGUF size overflow")?;
+            if has_engram && embedded.is_none() {
+                let mut shard_reader = BufReader::with_capacity(64 * 1024, File::open(&shard)?);
+                let (n, keys) = read_header(&mut shard_reader)?;
+                for _ in 0..keys {
+                    skip_value(&mut shard_reader, 8)?;
+                    let kind = word(&mut shard_reader)?;
+                    skip_value(&mut shard_reader, kind)?;
+                }
+                embedded = engram_tensor(&mut shard_reader, n)?;
+            }
+        }
+    }
+    let embedded_bytes = embedded.map_or(0, |(bytes, _)| bytes);
+    let engram_bytes = match &ple_path {
+        Some(p) => fs::metadata(p)?.len(),
+        None => embedded_bytes,
+    };
+    let core_bytes = total
+        .checked_sub(embedded_bytes)
+        .context("Engram exceeds GGUF size")?;
+    Ok(ModelMetadata {
+        fields,
+        ple_path,
+        core_bytes,
+        engram_bytes,
+    })
 }
 
 fn ggml_type_block_size(ggml_type: u32) -> Option<(u64, u64)> {
@@ -138,7 +256,7 @@ fn ggml_type_block_size(ggml_type: u32) -> Option<(u64, u64)> {
         6 => Some((32, 22)),    // Q5_0
         7 => Some((32, 24)),    // Q5_1
         8 => Some((32, 34)),    // Q8_0
-        9 => Some((32, 40)),    // Q8_1
+        9 => Some((32, 36)),    // Q8_1
         10 => Some((256, 84)),  // Q2_K
         11 => Some((256, 110)), // Q3_K
         12 => Some((256, 144)), // Q4_K
@@ -165,79 +283,39 @@ fn ggml_type_block_size(ggml_type: u32) -> Option<(u64, u64)> {
         39 => Some((32, 17)),   // MXFP4
         40 => Some((64, 36)),   // NVFP4
         41 => Some((128, 18)),  // Q1_0
+        42 => Some((64, 18)),   // Q2_0
+        43 => Some((1, 1)),     // F8_E4M3
         _ => None,
     }
 }
 
 /// Read `(bytes, ggml_type)` of an embedded `per_layer_token_embd.weight` Engram tensor from a GGUF header.
-pub fn embedded_engram_info(path: &Path) -> (u64, Option<u32>) {
-    let Ok(file) = File::open(path) else {
-        return (0, None);
-    };
-    let mut r = BufReader::with_capacity(64 * 1024, file);
-    let Ok(magic) = bytes::<4>(&mut r) else {
-        return (0, None);
-    };
-    if magic != *b"GGUF" {
-        return (0, None);
-    }
-    let Ok(ver) = word(&mut r) else {
-        return (0, None);
-    };
-    if !(2..=3).contains(&ver) {
-        return (0, None);
-    }
-    let (Ok(tensors), Ok(kv_count)) = (length(&mut r), length(&mut r)) else {
-        return (0, None);
-    };
-    if tensors > 100_000 || kv_count > 100_000 {
-        return (0, None);
-    }
-    for _ in 0..kv_count {
-        if string(&mut r).is_err() {
-            return (0, None);
-        }
-        let Ok(kind) = word(&mut r) else {
-            return (0, None);
-        };
-        if skip_value(&mut r, kind).is_err() {
-            return (0, None);
-        }
-    }
+fn engram_tensor(r: &mut Header, tensors: u64) -> Result<Option<(u64, u32)>> {
+    ensure!(tensors <= 100_000, "Invalid GGUF tensor count");
     for _ in 0..tensors {
-        let Ok(tname) = string(&mut r) else {
-            return (0, None);
-        };
-        let Ok(ndims) = word(&mut r) else {
-            return (0, None);
-        };
-        if ndims > 8 {
-            return (0, None);
-        }
+        let name = string(r)?;
+        let ndims = word(r)?;
+        ensure!((1..=8).contains(&ndims), "Invalid GGUF tensor dimensions");
         let mut elems = 1u64;
         for _ in 0..ndims {
-            let Ok(dim) = length(&mut r) else {
-                return (0, None);
-            };
-            elems = elems.saturating_mul(dim);
+            elems = elems
+                .checked_mul(length(r)?)
+                .context("GGUF tensor size overflow")?;
         }
-        let Ok(ggml_type) = word(&mut r) else {
-            return (0, None);
-        };
-        if length(&mut r).is_err() {
-            return (0, None);
-        }
-        if tname == "per_layer_token_embd.weight" {
-            if let Some((block_elems, block_bytes)) = ggml_type_block_size(ggml_type) {
-                return (
-                    elems.div_ceil(block_elems).saturating_mul(block_bytes),
-                    Some(ggml_type),
-                );
+        let ty = word(r)?;
+        let _offset = length(r)?;
+        if name == "per_layer_token_embd.weight" {
+            if let Some((block, bytes)) = ggml_type_block_size(ty) {
+                let size = elems
+                    .div_ceil(block)
+                    .checked_mul(bytes)
+                    .context("GGUF tensor size overflow")?;
+                return Ok(Some((size, ty)));
             }
-            return (0, Some(ggml_type));
+            break;
         }
     }
-    (0, None)
+    Ok(None)
 }
 
 /// Detect whether a model path or name represents an uncensored / abliterated variant.
@@ -269,14 +347,13 @@ pub fn is_secondary_shard(name: &str) -> bool {
 
 /// Parse `-00001-of-0000N.gguf` shard naming and return `(prefix, total_shards)` when split.
 pub fn split_shard_info(path: &Path) -> Option<(String, u32)> {
-    let name = path.file_name()?.to_str()?;
-    let stem = name.strip_suffix(".gguf")?;
+    if !path.extension()?.eq_ignore_ascii_case("gguf") {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
     let (prefix_part, total_str) = stem.rsplit_once("-of-")?;
     let (base_prefix, part_str) = prefix_part.rsplit_once('-')?;
-    if total_str.len() == 5
-        && part_str.len() == 5
-        && total_str.bytes().all(|b| b.is_ascii_digit())
-        && part_str.bytes().all(|b| b.is_ascii_digit())
+    if total_str.len() == 5 && part_str == "00001" && total_str.bytes().all(|b| b.is_ascii_digit())
     {
         let total = total_str.parse::<u32>().ok()?;
         if total >= 2 {
@@ -290,18 +367,9 @@ pub fn split_shard_info(path: &Path) -> Option<(String, u32)> {
 /// (either in the same folder or in a sibling `engram/` folder). Skips external override when a
 /// single-file GGUF already embeds a >= 6-bit Engram (Q5_1 / Q8_0 / F16 / BF16), avoiding extra
 /// page-cache RSS and load time for zero perplexity gain.
-pub fn find_external_ple(model_path: &Path, arch: &str) -> Option<PathBuf> {
-    if arch != "qwen4exp" {
-        return None;
-    }
-    if split_shard_info(model_path).is_none() {
-        let (bytes, ggml_type) = embedded_engram_info(model_path);
-        if bytes > 0 && matches!(ggml_type, Some(0 | 1 | 7 | 8 | 9 | 14 | 15 | 30)) {
-            return None;
-        }
-    }
+fn find_external_ple(model_path: &Path) -> Option<PathBuf> {
     let parent = model_path.parent()?;
-    let mut dirs = vec![parent.to_path_buf()];
+    let mut dirs = vec![parent.to_path_buf(), parent.join("engram")];
     if let Some(grand) = parent.parent() {
         dirs.push(grand.join("engram"));
         dirs.push(grand.to_path_buf());
@@ -315,6 +383,8 @@ pub fn find_external_ple(model_path: &Path, arch: &str) -> Option<PathBuf> {
             let p = entry.path();
             let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if p.is_file()
+                && p != model_path
+                && !download_in_progress(&p)
                 && lower.contains("engram")
                 && (lower.ends_with(".gguf_file") || lower.ends_with(".gguf"))
                 && p.metadata().is_ok_and(|m| m.len() >= 1 << 30)
@@ -343,45 +413,6 @@ pub fn find_external_ple(model_path: &Path, arch: &str) -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
-/// Return `(core_bytes, engram_bytes)` accounting for split shards, embedded Engram, and optional external `--ple` table.
-pub fn model_byte_breakdown(
-    path: &Path,
-    arch: &str,
-    ple_path: Option<&Path>,
-) -> (u64, u64) {
-    let first_len = fs::metadata(path).map_or(0, |m| m.len());
-    let Some((prefix, total)) = split_shard_info(path) else {
-        let embedded_engram = if arch == "qwen4exp" {
-            embedded_engram_info(path).0
-        } else {
-            0
-        };
-        let core = first_len.saturating_sub(embedded_engram);
-        let engram = ple_path
-            .and_then(|p| fs::metadata(p).ok())
-            .map_or(embedded_engram, |m| m.len());
-        return (core, engram);
-    };
-    let Some(dir) = path.parent() else {
-        return (first_len, 0);
-    };
-    let mut core = 0u64;
-    let mut bundled_engram = 0u64;
-    for idx in 1..=total {
-        let shard = dir.join(format!("{prefix}-{idx:05}-of-{total:05}.gguf"));
-        let len = fs::metadata(&shard).map_or(0, |m| m.len());
-        if arch == "qwen4exp" && idx == total {
-            bundled_engram = len;
-        } else {
-            core = core.saturating_add(len);
-        }
-    }
-    let engram = ple_path
-        .and_then(|p| fs::metadata(p).ok())
-        .map_or(bundled_engram, |m| m.len());
-    (core.max(first_len), engram)
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantTier {
     Low,
@@ -390,7 +421,7 @@ pub enum QuantTier {
 }
 
 impl QuantTier {
-    #[allow(dead_code)]
+    #[cfg(target_os = "linux")]
     pub fn label(self) -> &'static str {
         match self {
             Self::Low => "fast / low-bit",
@@ -443,6 +474,10 @@ impl QuantInfo {
             36 => Some(("TQ1_0", 1.7)),
             37 => Some(("TQ2_0", 2.1)),
             38 => Some(("MXFP4", 4.3)),
+            39 => Some(("NVFP4", 4.5)),
+            40 => Some(("Q1_0", 1.125)),
+            41 => Some(("Q2_0", 2.25)),
+            42 => Some(("F8_E4M3", 8.0)),
             _ => None,
         });
 
@@ -512,29 +547,16 @@ pub fn detect_supported_efforts(template: &str) -> Vec<String> {
 }
 
 pub fn map_effort_for_template(effort: &str, supported: &[String]) -> &'static str {
-    let has = |name: &str| supported.iter().any(|s| s == name);
-    match effort {
-        "low" => "low",
-        "medium" => {
-            if has("medium") {
-                "medium"
-            } else if has("high") {
-                "high"
-            } else {
-                "low"
-            }
-        }
-        "high" => {
-            if has("xhigh") {
-                "xhigh"
-            } else if has("high") {
-                "high"
-            } else {
-                "high"
-            }
-        }
-        _ => "low",
-    }
+    let (fallback, preferences): (_, &[&str]) = match effort {
+        "medium" => ("low", &["medium", "high", "low", "xhigh", "max"]),
+        "high" => ("high", &["xhigh", "high", "max", "medium", "low"]),
+        _ => ("low", &["low", "medium", "high", "xhigh", "max"]),
+    };
+    preferences
+        .iter()
+        .copied()
+        .find(|level| supported.iter().any(|s| s == level))
+        .unwrap_or(fallback)
 }
 
 /// Compute a safe GPU MoE expert cache budget (MiB) for `--cpu-moe --moe-cache-mib` on partial-offload
@@ -569,7 +591,10 @@ pub fn recommended_moe_cache_mib(
         let base = if has_mtp { 3960.0 } else { 3260.0 };
         (base, 11.0 * 2.0 * 256.0 * 2.0)
     } else {
-        ((core_mib as f64 * 0.14).max(1600.0), 32.0 * 4.0 * 128.0 * 2.0)
+        (
+            (core_mib as f64 * 0.14).max(1600.0),
+            32.0 * 4.0 * 128.0 * 2.0,
+        )
     };
     let kv_mib = (ctx as f64 * kv_elems_per_tok * kv_bpe) / (1024.0 * 1024.0);
     let overhead_mib = (base_non_expert_mib + kv_mib).ceil() as u64;

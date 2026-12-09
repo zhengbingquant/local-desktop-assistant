@@ -742,7 +742,8 @@ fn list_at_candidates(root: &Path, partial: &str) -> Vec<(String, bool)> {
     let (folder, prefix) = partial
         .rsplit_once('/')
         .map_or((".", partial), |(d, n)| (d, n));
-    let Ok(dir) = crate::tools::resolve(root, folder) else {
+    let Ok(ignore) = crate::policy::load_root_gitignore(root) else { return Vec::new(); };
+    let Ok(dir) = crate::tools::resolve_with_ignore(root, folder, &ignore) else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -770,8 +771,10 @@ fn list_at_candidates(root: &Path, partial: &str) -> Vec<(String, bool)> {
         } else {
             format!("{folder}/{name}")
         };
-        let is_dir = crate::tools::resolve(root, &rel).is_ok_and(|p| p.is_dir());
-        if is_dir {
+        let Ok(path) = crate::tools::resolve_with_ignore(root, &rel, &ignore) else {
+            continue;
+        };
+        if path.is_dir() {
             dirs.push((format!("{rel}/"), true));
         } else {
             files.push((rel, false));

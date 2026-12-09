@@ -91,8 +91,13 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         cfg.display(),
         data_dir()?.display()
     );
-    let active_model = ModelInfo::inspect(&s.model_file)
-        .unwrap_or_else(|_| ModelInfo::fallback(&s.model_file));
+    let default_path = fs::canonicalize(&s.model_file).unwrap_or_else(|_| s.model_file.clone());
+    let inspected = discovered.iter().find(|m| m.path == default_path);
+    let mut ready = inspected.is_some();
+    if !ready && s.model_file.is_file() {
+        eprintln!("Could not read GGUF metadata from {}", s.model_file.display());
+    }
+    let active_model = inspected.cloned().unwrap_or_else(|| ModelInfo::fallback(&s.model_file));
     if active_model.is_moe() {
         println!(
             "Model      {} ({} · {}x{} MoE, {} active · core {:.2} GiB + engram {:.2} GiB)",
@@ -110,10 +115,6 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
     if let Some(ple) = &active_model.ple_path {
         println!("Engram PLE {}", ple.display());
     }
-    if let Some(draft) = &active_model.draft_path {
-        println!("MTP Draft  {}", draft.display());
-    }
-    let mut ready = true;
     for (label, path) in [("Runtime", &s.server_binary), ("Weights", &s.model_file)] {
         match fs::metadata(path) {
             Ok(meta) if meta.is_file() && meta.len() > 0 => {
@@ -165,10 +166,8 @@ fn doctor(s: &Settings, cfg: &Path) -> Result<()> {
         );
         let list = String::from_utf8_lossy(&devices.stdout);
         println!("{}", printable(list.trim()));
-        if (s.auto_fit_gpu || s.gpu_layers > 0) && !list.contains("CUDA") {
-            eprintln!(
-                "This profile requests GPU offload, but the runtime could not see a CUDA device."
-            );
+        if !s.auto_fit_gpu && s.gpu_layers > 0 && list.lines().any(|line| line.trim() == "(none)") {
+            eprintln!("This profile requests GPU layers, but the runtime found no offload device.");
             ready = false;
         }
     }
@@ -287,31 +286,19 @@ impl Chat {
         }
     }
 
-    fn persist_effort(&mut self) {
-        self.settings.effort = Some(self.effort);
-        self.settings.thinking = self.effort.thinking_enabled();
-        if let Err(e) = self.settings.save(&self.config_path) {
-            eprintln!(
-                "  {} {}",
-                yellow("!"),
-                muted(&format!("Could not save effort preference: {e}"))
-            );
-        }
-    }
-
-    fn persist_show_thinking(&mut self, also_effort: bool) {
-        self.settings.show_thinking = self.show_thinking;
-        if also_effort {
-            self.settings.effort = Some(self.effort);
-            self.settings.thinking = self.effort.thinking_enabled();
-        }
-        if let Err(e) = self.settings.save(&self.config_path) {
-            eprintln!(
-                "  {} {}",
-                yellow("!"),
-                muted(&format!("Could not save thinking display preference: {e}"))
-            );
-        }
+    fn persist_thinking(&mut self, save_effort: bool, save_display: bool) -> Result<()> {
+        let update = |settings: &mut Settings| {
+            if save_effort {
+                settings.effort = Some(self.effort);
+                settings.thinking = self.effort.thinking_enabled();
+            }
+            if save_display {
+                settings.show_thinking = self.show_thinking;
+            }
+        };
+        Settings::update(&self.config_path, update)?;
+        update(&mut self.settings);
+        Ok(())
     }
 
     fn preload(&mut self) {
@@ -345,7 +332,10 @@ impl Chat {
             && server.alive()?
             && server.matches(&self.model, &kv)
         {
-            server.wait_ready()?;
+            if let Err(err) = server.wait_ready() {
+                self.backend.take();
+                return Err(err);
+            }
             self.agent.attach(
                 &server.base,
                 backend::API_ALIAS,
@@ -401,7 +391,8 @@ impl Chat {
             self.switch_model(target.clone())?;
         }
         self.effort = next;
-        self.persist_effort();
+        self.agent.set_effort(next);
+        let saved = self.persist_thinking(true, false);
         let new_kv = self.active_kv_cache();
         let needs_reload = had_backend && (self.model.path != prev_model || new_kv != prev_kv);
         if needs_reload {
@@ -411,6 +402,7 @@ impl Chat {
             }
         }
 
+        saved.context("Effort changed for this session, but could not save the preference")?;
         let est = self.estimated_tok_s();
         let detail = match next {
             Effort::Off => format!(
@@ -469,7 +461,10 @@ impl Chat {
             self.effort = Effort::Low;
             auto_enabled = true;
         }
-        self.persist_show_thinking(auto_enabled);
+        self.agent.set_effort(self.effort);
+        if let Err(e) = self.persist_thinking(auto_enabled, true) {
+            eprintln!("  {} Could not save thinking preference: {}", yellow("!"), printable(&e.to_string()));
+        }
         if next {
             let extra = if auto_enabled {
                 " · enabled effort: low so reasoning is generated"
@@ -958,7 +953,7 @@ impl Chat {
         );
         println!(
             "  {} {} input · {} output",
-            field("Session tokens"),
+            field("Tokens since open"),
             self.agent.total_prompt_tokens,
             self.agent.total_completion_tokens
         );
@@ -1050,8 +1045,8 @@ impl Chat {
             2 => self.cmd_model("")?,
             3 => self.cmd_permissions("")?,
             4 => {
+                Settings::update(&self.config_path, Settings::apply_hardware_tuning)?;
                 self.settings.apply_hardware_tuning();
-                self.settings.save(&self.config_path)?;
                 self.backend.take();
                 if terminal::interactive() {
                     self.preload();
@@ -1080,7 +1075,13 @@ impl Chat {
                 } else {
                     self.mode
                 };
-                self.settings.save(&self.config_path)?;
+                Settings::update(&self.config_path, |saved| {
+                    saved.model_file.clone_from(&self.settings.model_file);
+                    saved.effort = self.settings.effort;
+                    saved.thinking = self.settings.thinking;
+                    saved.show_thinking = self.settings.show_thinking;
+                    saved.permission_mode = self.settings.permission_mode;
+                })?;
                 println!(
                     "{} {} {}",
                     accent("●"),
@@ -1211,6 +1212,7 @@ impl Chat {
         }
         let (session, messages) = Session::open(&self.root, Some(id))?;
         self.agent.restore(messages)?;
+        self.agent.reset_usage();
         self.session = session;
         println!(
             "{} {} {}",
@@ -1363,9 +1365,6 @@ impl Chat {
         } else {
             messages[..start].to_vec()
         };
-        if let Some(changes) = changes {
-            changes.apply(&self.root)?;
-        }
         if kind == "files" {
             for msg in &mut retained[start..] {
                 if msg["role"] == "tool"
@@ -1380,8 +1379,18 @@ impl Chat {
             retained.push(json!({"role":"user","content":format!("I restored the file edits from turn {number} using /rewind files.")}));
             retained.push(json!({"role":"assistant","content":"The file edits were restored. I will read the current files before editing again."}));
         }
+        if let Some(changes) = &changes {
+            changes.apply(&self.root)?;
+        }
+        if let Err(save_error) = self.session.save(&retained) {
+            if let Some(changes) = changes {
+                changes.rollback(&self.root).with_context(|| {
+                    format!("Could not save the rewound session ({save_error}); file rollback also failed")
+                })?;
+            }
+            return Err(save_error.context("Could not save the rewound session"));
+        }
         self.agent.restore(retained)?;
-        self.session.save(self.agent.messages())?;
         println!(
             "{} {}",
             accent("●"),
@@ -1510,6 +1519,7 @@ impl Chat {
                 let (fresh, _) = Session::open(&self.root, None)?;
                 fresh.save(&messages)?;
                 self.agent.restore(messages)?;
+                self.agent.reset_usage();
                 self.session = fresh;
                 println!(
                     "{} {} {}",
@@ -1542,7 +1552,7 @@ impl Chat {
                         "\n{} {} {}{}",
                         accent("●"),
                         bold(call["name"].as_str().unwrap_or("file")),
-                        args["path"].as_str().unwrap_or(""),
+                        printable(args["path"].as_str().unwrap_or("")),
                         if restored {
                             format!(" {}", yellow("(restored)"))
                         } else {
@@ -1650,7 +1660,13 @@ fn run() -> Result<()> {
     let mut model = if let Some(ref spec) = cli.model {
         models::resolve_arg(spec, &discovered)?
     } else {
-        ModelInfo::inspect(&s.model_file).unwrap_or_else(|_| ModelInfo::fallback(&s.model_file))
+        let default_path = fs::canonicalize(&s.model_file).unwrap_or_else(|_| s.model_file.clone());
+        match discovered.iter().find(|m| m.path == default_path) {
+            Some(model) => model.clone(),
+            None if s.model_file.is_file() => ModelInfo::inspect(&default_path)
+                .context("Configured model could not be loaded. Use --model to select another file")?,
+            None => ModelInfo::fallback(&s.model_file),
+        }
     };
 
     let effort = if let Some(e) = cli.effort {
@@ -1670,6 +1686,8 @@ fn run() -> Result<()> {
     let prompt = system_prompt(&root, &model.name, &model.path)?;
     let effective_ctx = s.context.min(model.context_length as usize);
     let mut agent = Agent::disconnected(&prompt, effective_ctx, s.max_tokens, s.max_steps)?;
+    agent.set_effort(effort);
+    agent.set_mode(mode);
     agent.set_supported_efforts(model.supported_efforts.clone());
     agent.set_sampling(model.sampling_temp, model.sampling_top_p, model.sampling_top_k);
     if !saved.is_empty() {

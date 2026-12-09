@@ -1,6 +1,5 @@
 use crate::{Mode, safe};
 use anyhow::{Context, Result, bail, ensure};
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
 use std::{
     fs,
@@ -82,25 +81,38 @@ fn normalize(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+// Find a normalized UTF-8 byte offset in the original text. CRLF consumes two
+// original bytes and one normalized byte. All other bytes keep their positions.
+fn original_offset(text: &str, normalized: usize) -> usize {
+    let mut original = 0;
+    for _ in 0..normalized {
+        if text.as_bytes()[original..].starts_with(b"\r\n") {
+            original += 1;
+        }
+        original += 1;
+    }
+    original
+}
+
+fn with_line_endings(text: &str, example: &str) -> String {
+    let normalized = normalize(text);
+    if example.contains("\r\n") {
+        normalized.replace('\n', "\r\n")
+    } else if example.contains('\r') && !example.contains('\n') {
+        normalized.replace('\n', "\r")
+    } else {
+        normalized
+    }
+}
+
 pub struct Workspace {
     pub root: PathBuf,
-    ignore: Gitignore,
 }
 impl Workspace {
     pub fn open(path: &Path) -> Result<Self> {
         let root = dunce::canonicalize(path).context("Workspace folder unavailable")?;
         ensure!(root.is_dir(), "Expected a workspace directory");
-        let mut builder = GitignoreBuilder::new(&root);
-        let ignorefile = root.join(".gitignore");
-        if fs::symlink_metadata(&ignorefile)
-            .is_ok_and(|m| m.is_file() && !crate::linked(&m) && m.len() <= 100_000)
-        {
-            builder.add(ignorefile);
-        }
-        Ok(Self {
-            root,
-            ignore: builder.build()?,
-        })
+        Ok(Self { root })
     }
     pub fn path(&self, s: &str) -> Result<PathBuf> {
         let request = Path::new(s.trim_matches(['"', '\'']));
@@ -109,8 +121,10 @@ impl Workspace {
         } else {
             request.to_path_buf()
         };
+        let ignore = crate::policy::load_root_gitignore(&self.root)?;
         let mut dest = self.root.clone();
-        for part in rel.components() {
+        let mut parts = rel.components().peekable();
+        while let Some(part) = parts.next() {
             match part {
                 Component::CurDir => continue,
                 Component::ParentDir => {
@@ -152,8 +166,7 @@ impl Workspace {
                         Ok(m) => {
                             ensure!(!crate::linked(&m), "Links and junctions are excluded");
                             ensure!(
-                                !self
-                                    .ignore
+                                !ignore
                                     .matched_path_or_any_parents(&dest, m.is_dir())
                                     .is_ignore(),
                                 "Git-ignored path"
@@ -161,9 +174,8 @@ impl Workspace {
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                             ensure!(
-                                !self
-                                    .ignore
-                                    .matched_path_or_any_parents(&dest, false)
+                                !ignore
+                                    .matched_path_or_any_parents(&dest, parts.peek().is_some())
                                     .is_ignore(),
                                 "Git-ignored path"
                             );
@@ -180,8 +192,9 @@ impl Workspace {
         &'a self,
         base: &Path,
         depth: usize,
-    ) -> impl Iterator<Item = walkdir::DirEntry> + 'a {
-        walkdir::WalkDir::new(base)
+    ) -> Result<impl Iterator<Item = walkdir::DirEntry> + 'a> {
+        let ignore = crate::policy::load_root_gitignore(&self.root)?;
+        Ok(walkdir::WalkDir::new(base)
             .max_depth(depth)
             .follow_links(false)
             .into_iter()
@@ -189,13 +202,10 @@ impl Workspace {
                 e.depth() == 0
                     || (!excluded(&e.file_name().to_string_lossy())
                         && fs::symlink_metadata(e.path()).is_ok_and(|m| !crate::linked(&m))
-                        && !self
-                            .ignore
-                            .matched(e.path(), e.file_type().is_dir())
-                            .is_ignore())
+                        && !ignore.matched(e.path(), e.file_type().is_dir()).is_ignore())
             })
             .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.file_type().is_file()))
     }
     pub fn guidance(&self) -> String {
         self.path("AGENTS.md")
@@ -220,7 +230,7 @@ impl Workspace {
                 ensure!(dir.is_dir(), "Expected a folder");
                 let mut entries = Vec::new();
                 for e in self
-                    .walk(&dir, integer(args, "max_depth", 4, 1, 6)?)
+                    .walk(&dir, integer(args, "max_depth", 4, 1, 6)?)?
                     .take(integer(args, "max_entries", 120, 1, 200)?)
                 {
                     entries.push(format!(
@@ -285,7 +295,7 @@ impl Workspace {
                 let mut scanned = 0;
                 let mut buf = Vec::new();
                 for e in self
-                    .walk(&base, 10)
+                    .walk(&base, 10)?
                     .filter(|e| glob.is_match(e.file_name()))
                     .take(4000)
                 {
@@ -349,7 +359,7 @@ impl Workspace {
             None
         };
         let old = text(before.as_deref().unwrap_or_default())?;
-        let mut next = match name {
+        let next = match name {
             "delete_file" => {
                 ensure!(before.is_some(), "File does not exist");
                 String::new()
@@ -365,11 +375,25 @@ impl Workspace {
                     "Invalid replacement size"
                 );
                 let normalized = normalize(old);
+                let start = normalized
+                    .find(&from)
+                    .context("old_text must match exactly once")?;
+                let next_char = start + from.chars().next().unwrap().len_utf8();
                 ensure!(
-                    normalized.matches(&from).count() == 1,
+                    !normalized[next_char..].contains(&from),
                     "old_text must match exactly once"
                 );
-                normalized.replacen(&from, &normalize(to), 1)
+                let start = original_offset(old, start);
+                let end = start + original_offset(&old[start..], from.len());
+                let matched = &old[start..end];
+                let example = if matched.contains(['\r', '\n']) {
+                    matched
+                } else {
+                    old
+                };
+                let mut edited = old.to_owned();
+                edited.replace_range(start..end, &with_line_endings(to, example));
+                edited
             }
             _ => {
                 let s = string(args, "content")?;
@@ -377,12 +401,16 @@ impl Workspace {
                     s.chars().count() <= 150_000,
                     "Write exceeds 150,000 characters"
                 );
-                normalize(s)
+                with_line_endings(s, old)
             }
         };
-        if old.contains("\r\n") {
-            next = next.replace('\n', "\r\n");
-        }
+        let bom = before
+            .as_ref()
+            .is_some_and(|b| b.starts_with(&[0xef, 0xbb, 0xbf]));
+        ensure!(
+            next.len() as u64 + if bom { 3 } else { 0 } <= MAX && !next.contains('\0'),
+            "Result exceeds 2 MiB or contains binary data"
+        );
         if name != "delete_file" && before.is_some() && next == old {
             return Ok("No change needed.".into());
         }
@@ -407,30 +435,32 @@ impl Workspace {
         {
             bail!("User declined the change");
         }
-        self.path(rel)?;
-        ensure!(
-            match &before {
-                Some(bytes) => read(&path).is_ok_and(|b| b == *bytes),
-                None => !path.exists(),
-            },
-            "File changed during review. Read it again."
-        );
+        let verify_original = || -> Result<()> {
+            self.path(rel)?;
+            if let Some(bytes) = &before {
+                ensure!(
+                    read(&path)? == *bytes,
+                    "File changed during review. Read it again."
+                );
+            }
+            Ok(())
+        };
         if name == "delete_file" {
+            verify_original()?;
             fs::remove_file(path)?;
             return Ok(format!("Deleted {rel}"));
         }
+        self.path(rel)?;
         let parent = path.parent().context("Invalid target")?;
         fs::create_dir_all(parent)?;
         self.path(rel)?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        if before
-            .as_ref()
-            .is_some_and(|b| b.starts_with(&[0xef, 0xbb, 0xbf]))
-        {
+        if bom {
             tmp.write_all(&[0xef, 0xbb, 0xbf])?;
         }
         tmp.write_all(next.as_bytes())?;
-        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        verify_original()?;
         if before.is_none() {
             tmp.persist_noclobber(&path)?;
         } else {

@@ -1,9 +1,11 @@
+use ignore::gitignore::Gitignore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,37 +97,59 @@ fn number(args: &Value, field: &str, default: usize, max: usize) -> Result<usize
 
 // Resolve existing symlinks component by component, also for paths with missing parents.
 pub(crate) fn resolve(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    resolve_with_ignore(root, raw, &crate::policy::load_root_gitignore(root).map_err(|e| e.to_string())?)
+}
+
+pub(crate) fn resolve_with_ignore(
+    root: &Path,
+    raw: &str,
+    ignore: &Gitignore,
+) -> Result<PathBuf, String> {
     if raw.is_empty() {
         return Err("Path cannot be empty".into());
     }
     let mut path = root.to_path_buf();
-    for part in Path::new(raw).components() {
-        match part {
+    let mut requested = root.to_path_buf();
+    let mut parts = Path::new(raw).components().peekable();
+    while let Some(part) = parts.next() {
+        let name = match part {
             Component::CurDir => continue,
-            Component::Normal(name) => {
-                if crate::policy::is_secret_name(&name.to_string_lossy()) {
-                    return Err("Access to secret or credential files is blocked".into());
-                }
-                path.push(name);
-            }
+            Component::Normal(name) => name,
             _ => return Err("Use a workspace-relative path without '..'".into()),
+        };
+        requested.push(name);
+        path.push(name);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => Some(meta),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(reason(err)),
+        };
+        let is_link = meta.as_ref().is_some_and(|m| m.is_symlink());
+        let is_dir = parts.peek().is_some() || if is_link {
+            path.is_dir()
+        } else {
+            meta.as_ref().is_some_and(|m| m.is_dir())
+        };
+        if crate::policy::is_excluded_path_component(&name.to_string_lossy())
+            || ignore.matched(&requested, is_dir).is_ignore()
+            || (path != requested && ignore.matched(&path, is_dir).is_ignore())
+        {
+            return Err("Access to ignored, binary, or sensitive paths is blocked".into());
         }
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_symlink() => {
-                path = fs::canonicalize(&path).map_err(reason)?;
-                if path
-                    .file_name()
-                    .is_some_and(|n| crate::policy::is_secret_name(&n.to_string_lossy()))
+        if is_link {
+            path = fs::canonicalize(&path).map_err(reason)?;
+            let relative = path
+                .strip_prefix(root)
+                .map_err(|_| "Path leaves the workspace")?;
+            let mut target = root.to_path_buf();
+            for name in relative {
+                target.push(name);
+                if crate::policy::is_excluded_path_component(&name.to_string_lossy())
+                    || ignore.matched(&target, target != path || is_dir).is_ignore()
                 {
-                    return Err("Access to secret or credential files is blocked".into());
+                    return Err("Symlink points to an ignored, binary, or sensitive path".into());
                 }
             }
-            Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(reason(err)),
-        }
-        if !path.starts_with(root) {
-            return Err("Path leaves the workspace".into());
         }
     }
     Ok(path)
@@ -229,7 +253,14 @@ fn find_in_line(line: &str, needle: &str, needle_lower: Option<&str>) -> Option<
             let n = lower_q.as_bytes();
             return h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n));
         }
-        line.to_lowercase().find(lower_q)
+        let hit = line.to_lowercase().find(lower_q)?;
+        // Unicode lowercasing can change byte lengths. Return an offset in the
+        // original line so long excerpts still include the matching text.
+        let mut end = 0;
+        line.char_indices().find_map(|(index, ch)| {
+            end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            (hit < end).then_some(index)
+        })
     } else {
         line.find(needle)
     }
@@ -241,7 +272,7 @@ fn explore(
     depth: usize,
     query: Option<(&str, bool)>,
 ) -> Result<String, String> {
-    let ignore = crate::policy::load_root_gitignore(root);
+    let ignore = crate::policy::load_root_gitignore(root).map_err(|e| e.to_string())?;
     let needle_lower = query.and_then(|(q, ci)| ci.then(|| q.to_lowercase()));
     let mut output = Listing::new();
     let mut stack = vec![(start.to_path_buf(), 0)];
@@ -450,13 +481,21 @@ pub(crate) fn publish(path: &Path, original: Option<&str>, changed: &str) -> Res
                         ErrorKind::Unsupported | ErrorKind::PermissionDenied
                     ) =>
                 {
-                    let mut created = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(path)
-                        .map_err(reason)?;
-                    created.write_all(changed.as_bytes()).map_err(reason)?;
-                    created.sync_all().map_err(reason)?;
+                    // Publish the completed file without exposing a partial write or
+                    // replacing a destination created while the edit was in progress.
+                    let source = CString::new(temp.as_os_str().as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    let dest = CString::new(path.as_os_str().as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    let rc = unsafe {
+                        libc::renameat2(
+                            libc::AT_FDCWD, source.as_ptr(), libc::AT_FDCWD, dest.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(reason(std::io::Error::last_os_error()));
+                    }
                 }
                 Err(err) => return Err(reason(err)),
             }
@@ -537,6 +576,10 @@ fn run_command(
         approval,
         &format!("Run locally in {cwd:?} (limit {seconds}s)\n{argv:?}"),
     )?;
+
+    if resolve(root, optional_path(args, "cwd")?)? != cwd {
+        return Err("Working directory changed during approval; retry".into());
+    }
 
     // A nonblocking socket merges both output streams without reader threads that can outlive a command.
     let (mut reader, writer) = UnixStream::pair().map_err(reason)?;

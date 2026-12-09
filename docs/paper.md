@@ -103,7 +103,7 @@ To eliminate behavioral drift between Linux and Windows while respecting `AGENTS
 
 - **`src/gguf.rs`** serves as the single source of truth for GGUF header parsing, shard filtering (`-00002-of-00004`), quantization tier classification (`QuantTier`), template effort detection (`detect_supported_efforts`), and memory-bandwidth throughput modeling (`estimate_decode_tps`).
 - **`src/policy.rs`** enforces identical workspace boundaries on both platforms: blocking `.env` / `.env.*` (while allowing `.env.example`, `.sample`, `.template`), SSH private keys, `.pem` / `.key` / `.p12` / `.pfx`, `.npmrc`, `.netrc`, `.aws`, and service-account credentials; skipping build/VCS directories and binary assets; and honoring root `.gitignore` — without false-positiving on source files named `password_hash.rs` or `secret_manager.py`.
-- **Atomic publish & conflict-checked `/rewind`:** Edits verify file hashes against the reviewed snapshot before publishing through a same-directory temp file (falling back cleanly to atomic `create_new` when `hard_link` is unsupported). Linux records SHA-256 inverse-edit checkpoints per turn so `/rewind` (`Esc Esc`) can safely roll back `files`, `chat`, or `both` across restarts.
+- **Atomic publish & conflict-checked `/rewind`:** Edits verify file hashes against the reviewed snapshot before publishing through a same-directory temp file (using no-clobber publication for newly created files). Linux records SHA-256 inverse-edit checkpoints per turn so `/rewind` (`Esc Esc`) can safely roll back `files`, `chat`, or `both` across restarts.
 
 ---
 
@@ -271,7 +271,7 @@ Consistent with Luma's repository design rules, we record the explicit engineeri
 
 ## 7. Reproducibility & Artifact Manifest
 
-Every benchmark figure and weight artifact in this paper is reproducible locally from pinned upstream revisions:
+The table identifies the runtime, checkpoint and published weights used in this study. Repeating the original evaluation also requires its calibration and evaluation corpora and its 20-task runner. This repository includes the separate decode and direct-answer GPQA Physics scripts.
 
 | Artifact | Pinned Identifier / Digest |
 | :--- | :--- |
@@ -280,18 +280,17 @@ Every benchmark figure and weight artifact in this paper is reproducible locally
 | **Inference Runtime & Quantizer** | `ggml-org/llama.cpp` release `b12927` (`76500211950d5337bc5750df4dd98e8584ed1384`) |
 | **`Qwen3.8-27B-Q4_K_M-imatrix.gguf`** | `18,516,160,960 B` (`17.24 GiB`) · SHA-256 `e5180db10c94c2a2a23b6b97793383d6ba0517283a31e26fdf842c1bc0290c90` |
 | **`Qwen3.8-27B-Q6_K-imatrix.gguf`** | `23,211,160,000 B` (`21.61 GiB`) · SHA-256 `933a092ee730f989c35cf3631ee2bbd43be19476128572292cec106e40269892` |
-| **`Qwen3.8-27B.imatrix`** | `24` BF16 chunks (`96` calibration files, `400` tensor entries, `0%` overlap with `33`-file eval corpus) |
+| **[Qwen3.8-27B.imatrix](https://huggingface.co/blue1ambient/Qwen3.8-27B-Luma-GGUF/blob/a8ce61ef353a364f7f8f201c4565c7b1b2568e1e/Qwen3.8-27B.imatrix)** | 23,337,216 bytes · SHA-256 `dd0beb2b09f50fffb114ce540342900ca482b8595cf2aa081c22ad4c6880526c` |
 
-### Exact Reproduction Commands (Linux)
+### Rebuilding the published model tiers (Linux)
 
 ```bash
-# 1. Verify pinned BF16 source & install pinned b12927 runtime
-python3 scripts/download.py
-bash scripts/runtime.sh install
+# 1. Fetch the 27B BF16 source and the study’s b12927 converter and quantizer
+python3 scripts/download.py 27b
+bash scripts/runtime.sh install-converter
 
-# 2. Generate BF16 importance matrix (optional; place at ~/.local/share/luma/models/Qwen3.8-27B.imatrix)
-# llama-imatrix -m .Qwen3.8-27B-BF16.gguf -f calib_corpus.txt --chunks 24 -c 512 -b 512 -ub 512 -ngl 8 -t 8 -o Qwen3.8-27B.imatrix
-
+# 2. Place the published Qwen3.8-27B.imatrix from the table in the models
+# directory and check its SHA-256 against the manifest before continuing.
 # 3. Quantize both tiers with DeltaNet tensor protection (auto-uses .imatrix when present)
 bash scripts/runtime.sh convert Q4_K_M
 bash scripts/runtime.sh convert Q6_K

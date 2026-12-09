@@ -54,8 +54,8 @@ impl Agent {
     ) -> Result<Self> {
         ensure!(max_steps > 0, "max_steps must be positive");
         ensure!(
-            max_tokens > 0 && max_tokens < context,
-            "max_tokens must be positive and smaller than the server context"
+            max_tokens > 0 && context > 1,
+            "max_tokens must be positive and context must be at least two tokens"
         );
 
         let client = Client::builder()
@@ -131,11 +131,14 @@ impl Agent {
             "choose an http(s) server URL on localhost or a loopback IP"
         );
         ensure!(!model.trim().is_empty(), "set a model name or use auto");
-        self.base = base.trim_end_matches('/').to_string();
+        let base = base.trim_end_matches('/');
+        if self.base != base || self.server_pid != pid {
+            self.count_endpoint = true;
+        }
+        self.base = base.to_string();
         self.api_key = api_key.map(str::to_owned);
         self.model = model.to_string();
         self.server_pid = pid;
-        self.count_endpoint = true;
         Ok(())
     }
 
@@ -196,12 +199,10 @@ impl Agent {
     }
 
     pub fn set_context(&mut self, context: usize) {
-        if context >= 1024 {
-            self.context = context;
-            if self.max_tokens >= self.context {
-                self.max_tokens = (self.context / 2).max(1);
-            }
-        }
+        self.context = context.max(1);
+        self.last_input_tokens = None;
+        self.last_output_tokens = None;
+        self.last_tok_per_sec = None;
     }
 
     pub fn set_streaming(&mut self, enabled: bool) {
@@ -257,7 +258,16 @@ impl Agent {
             + 192
     }
 
+    pub fn reset_usage(&mut self) {
+        self.total_prompt_tokens = 0;
+        self.total_completion_tokens = 0;
+        self.total_tool_calls = 0;
+        self.speed_samples.clear();
+        self.last_tok_per_sec = None;
+    }
+
     pub fn reset(&mut self) {
+        self.reset_usage();
         self.history.truncate(1);
         self.known_history_len = 0;
         self.last_input_tokens = None;
@@ -339,7 +349,7 @@ impl Agent {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn turn(
         &mut self,
         root: &Path,
@@ -566,6 +576,8 @@ impl Agent {
                             tools::execute(root, name, &args, &mut |review| {
                                 if self.streaming {
                                     terminal::print_colored_diff(review);
+                                } else {
+                                    eprintln!("{}", terminal::printable(review));
                                 }
                                 true
                             })

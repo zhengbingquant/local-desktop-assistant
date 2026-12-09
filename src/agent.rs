@@ -41,18 +41,22 @@ impl Agent {
         } else {
             Chat::default()
         };
-        let args: Vec<String> = std::env::args().map(|a| a.to_ascii_lowercase()).collect();
+        let args: Vec<String> = std::env::args_os()
+            .map(|a| a.to_string_lossy().to_ascii_lowercase())
+            .collect();
         let has_flag = |names: &[&str]| {
             args.iter()
                 .any(|a| names.iter().any(|n| a == n || a.starts_with(&format!("{n}="))))
         };
         if !has_flag(&["--reasoning-effort", "-reasoningeffort"])
             && let Some(saved) = store.get_pref("reasoning_effort")
+            && matches!(saved.as_str(), "none" | "off" | "low" | "medium" | "high")
         {
             opt.reasoning_effort = saved;
         }
         if !has_flag(&["--kv-cache-type", "-kvcachetype"])
             && let Some(saved) = store.get_pref("kv_cache_type")
+            && matches!(saved.as_str(), "q4_0" | "q8_0" | "f16")
         {
             opt.kv_cache_type = saved;
         }
@@ -63,6 +67,9 @@ impl Agent {
             show = saved == "show";
         }
         let model = match model::resolve(&home, &opt.model).and_then(|p| Model::inspect(p, &opt)) {
+            Ok(m) if opt.model.eq_ignore_ascii_case("auto") && opt.draft_model.is_none() => {
+                Some(model::model_for_effort(&home, &opt.reasoning_effort, &m, &opt).unwrap_or(m))
+            }
             Ok(m) => Some(m),
             Err(e) if opt.model == "auto" => {
                 eprintln!("{} Browse saved chats or use /model.", safe(&e.to_string()));
@@ -158,7 +165,7 @@ impl Agent {
         }
     }
     fn preload(&mut self) {
-        if self.server.is_some() {
+        if !ui::interactive() || self.server.is_some() {
             return;
         }
         if let Some(m) = &self.model
@@ -175,7 +182,10 @@ impl Agent {
         if let Some(s) = self.server.as_mut()
             && s.alive()
         {
-            s.wait_ready(&m.name)?;
+            if let Err(e) = s.wait_ready(&m.name) {
+                self.server.take();
+                return Err(e);
+            }
         } else {
             self.server.take();
             self.server = Some(Server::start(&self.home, &self.opt, m)?);
@@ -186,6 +196,14 @@ impl Agent {
         let room = m
             .ctx
             .saturating_sub(self.estimate() + history::estimate(extra) + 64);
+        let thinking = m.reasoning && !matches!(self.opt.reasoning_effort.as_str(), "none" | "off");
+        let budget = if thinking {
+            self.opt.reasoning_budget()
+        } else {
+            0
+        } as usize;
+        // Reserve at least a quarter of the completion for the visible answer.
+        let max_tokens = room.max(1).min(4096.max((budget * 4).div_ceil(3)));
         let mut body = json!({
             "model": m.path.file_stem().unwrap_or_default().to_string_lossy(),
             "messages": messages,
@@ -194,7 +212,7 @@ impl Agent {
             "parallel_tool_calls": false,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "max_tokens": room.clamp(256,4096),
+            "max_tokens": max_tokens,
             "temperature": m.temp, "top_p": m.top_p, "top_k": m.top_k
         });
         if m.reasoning {
@@ -206,8 +224,8 @@ impl Agent {
                     "enable_thinking": true,
                     "reasoning_effort": mapped
                 });
-                if self.opt.thinking_budget > 0 {
-                    body["reasoning_budget_tokens"] = self.opt.thinking_budget.into();
+                if budget > 0 {
+                    body["reasoning_budget_tokens"] = budget.min(max_tokens * 3 / 4).into();
                     body["reasoning_budget_message"] =
                         json!("\nI should conclude thinking now and provide the final answer.\n");
                 }
@@ -258,9 +276,10 @@ impl Agent {
             .iter()
             .filter_map(|v| v["function"]["name"].as_str())
             .collect();
-        history::legacy(&mut reply.message, &allowed, user, &self.ws);
         if choice == "none" {
             reply.message.as_object_mut().unwrap().remove("tool_calls");
+        } else {
+            history::legacy(&mut reply.message, &allowed, user, &self.ws);
         }
         for _ in 0..2 {
             if reply.finish != "length"
@@ -287,7 +306,7 @@ impl Agent {
             let more = match self.generate(choice, &extra) {
                 Ok(r) => r,
                 Err(e) if !crate::interrupted() => {
-                    eprintln!("Continuation stopped: {e}");
+                    eprintln!("Continuation stopped: {}", safe(&e.to_string()));
                     break;
                 }
                 Err(e) => return Err(e),
@@ -307,9 +326,8 @@ impl Agent {
             if choice != "none" && more.message["tool_calls"].is_array() {
                 reply.message["tool_calls"] = more.message["tool_calls"].clone();
             }
-            history::legacy(&mut reply.message, &allowed, user, &self.ws);
-            if choice == "none" {
-                reply.message.as_object_mut().unwrap().remove("tool_calls");
+            if choice != "none" {
+                history::legacy(&mut reply.message, &allowed, user, &self.ws);
             }
         }
         Ok(reply)
@@ -324,14 +342,6 @@ impl Agent {
             user.chars().count() <= ctx.max(6000),
             "Message exceeds the context limit. Refer to a project file instead."
         );
-        let prev_len = self.chat.messages.len();
-        let prev_dirty = self.chat.dirty;
-        let prev_last_content = self
-            .chat
-            .messages
-            .last()
-            .filter(|m| m["role"] == "user")
-            .map(|m| history::content(m).to_owned());
         if let Some(last) = self
             .chat
             .messages
@@ -351,27 +361,7 @@ impl Agent {
             self.save(false)?;
             let summary = round == 8 || count >= 12;
             println!("\n{}", ui::accent("● Luma"));
-            let mut reply = match self.complete(if summary { "none" } else { "auto" }, user, summary)
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    if round == 0 {
-                        if let Some(orig) = prev_last_content {
-                            if let Some(last) = self.chat.messages.get_mut(prev_len - 1) {
-                                last["content"] = orig.into();
-                            }
-                        } else {
-                            self.chat.messages.truncate(prev_len);
-                        }
-                        self.chat.dirty = self.chat.id.is_some() || prev_dirty;
-                        self.known = None;
-                        if self.chat.dirty && !self.chat.messages.is_empty() {
-                            let _ = self.save(false);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
+            let mut reply = self.complete(if summary { "none" } else { "auto" }, user, summary)?;
             let mut pending = Vec::new();
             if let Some(calls) = reply.message["tool_calls"].as_array_mut() {
                 for c in calls {
@@ -489,10 +479,12 @@ impl Agent {
             self.store.current(&ws.root, false)?
         };
         let mut chat = Chat::default();
+        let mut workspace_changed = !crate::same_path(&ws.root, &self.ws.root);
         if let Some(id) = selection {
             let (original, loaded) = self.store.load(&id)?;
             chat = loaded;
             if copy {
+                workspace_changed |= !crate::same_path(&original, &ws.root);
                 chat.id = None;
                 chat.revision = 0;
                 chat.dirty = true;
@@ -503,8 +495,10 @@ impl Agent {
                 self.store.select(&ws.root, Some(&id))?;
             }
         }
-        if !crate::same_path(&ws.root, &self.ws.root) {
+        if workspace_changed {
             self.mode = Mode::Ask;
+            self.web = false;
+            println!("Workspace changed. Permission mode is Ask and web research is off.");
         }
         self.guidance = ws.guidance();
         self.ws = ws;
@@ -590,51 +584,54 @@ impl Agent {
         }
     }
     fn model_command(&mut self, arg: &str) -> Result<()> {
-        let path = if arg.is_empty() {
-            let paths = model::discover(&self.home);
-            ensure!(!paths.is_empty(), "No GGUF files found under models/");
-            let choices = paths
+        let mut options = self.opt.clone();
+        options.draft_model = None;
+        if options.speculative == "draft-mtp" {
+            options.speculative = "auto".into();
+        }
+        let new = if arg.is_empty() {
+            let mut models = model::installed(&self.home, &options);
+            ensure!(
+                !models.is_empty(),
+                "No readable GGUF models found under models/"
+            );
+            let choices = models
                 .iter()
-                .map(|p| {
+                .map(|m| {
+                    let filename = m
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let gib = m.size_bytes as f64 / (1u64 << 30) as f64;
+                    let speed = m.estimate_tok_s(&options.kv_cache_type);
                     (
-                        p.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned(),
-                        format!(
-                            "{:.1} GiB",
-                            p.metadata().map_or(0, |m| m.len()) as f64 / (1u64 << 30) as f64
-                        ),
+                        filename,
+                        format!("{} · {gib:.1} GiB · ~{speed:.1} tok/s", m.quant),
                     )
                 })
                 .collect::<Vec<_>>();
             let active = self
                 .model
                 .as_ref()
-                .and_then(|m| paths.iter().position(|p| p == &m.path))
+                .and_then(|m| models.iter().position(|candidate| candidate.path == m.path))
                 .unwrap_or(0);
             let Some(i) = ui::choose("Select a local model", &choices, active)? else {
                 return Ok(());
             };
-            paths[i].clone()
+            models.swap_remove(i)
         } else {
-            model::resolve(&self.home, arg)?
+            Model::inspect(model::resolve(&self.home, arg)?, &options)?
         };
-        if self.model.as_ref().is_some_and(|m| m.path == path) {
-            println!("{} is active.", self.name());
+        if self.model.as_ref().is_some_and(|m| m.path == new.path) {
+            println!("{} is active.", safe(self.name()));
             return Ok(());
         }
-        let mut options = self.opt.clone();
-        options.draft_model = None;
-        if options.speculative == "draft-mtp" {
-            options.speculative = "auto".into();
-        }
-        let new = Model::inspect(path, &options)?;
-        if self.server.take().is_some() {
-            self.server = Some(Server::start(&self.home, &options, &new)?);
-        }
+        self.server.take();
         self.opt = options;
         self.model = Some(new);
+        self.preload();
         self.known = None;
         println!("Selected {}", safe(self.name()));
         Ok(())
@@ -666,7 +663,7 @@ impl Agent {
                     .map_or(0.0, |m| m.estimate_tok_s(&self.opt.kv_cache_type));
                 println!(
                     "Model       {} ({quant})\nKV cache    {}\nEffort      {} (~{est:.1} tok/s est.)\nThinking    {}\nMode        {}\nContext     {} / {} tokens\nWorkspace   {}",
-                    self.name(),
+                    safe(self.name()),
                     self.opt.kv_cache_type,
                     self.opt.reasoning_effort,
                     if self.show { "show process" } else { "compact \"Thinking…\"" },
@@ -790,7 +787,16 @@ impl Agent {
                         ("full", "Allow edits and shell without further prompts"),
                     ],
                 )? {
-                    self.mode = Mode::parse(&v)?;
+                    let next = Mode::parse(&v)?;
+                    if next == Mode::Full
+                        && self.mode != Mode::Full
+                        && !ui::confirm(
+                            "Enable Full access for this session? File changes, deletions and PowerShell commands will run without further approval.",
+                        )?
+                    {
+                        return Ok(true);
+                    }
+                    self.mode = next;
                     self.known = None;
                     println!("{} mode", self.mode.label());
                 }
@@ -803,13 +809,8 @@ impl Agent {
                     _ => bail!("Use /think [on|off|show|hide]"),
                 };
                 self.show = next;
-                if next && matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
-                    self.opt.reasoning_effort = "low".into();
-                    let _ = self.store.set_pref("reasoning_effort", "low");
-                }
-                let _ = self
-                    .store
-                    .set_pref("thinking_display", if self.show { "show" } else { "hide" });
+                self.store
+                    .set_pref("thinking_display", if self.show { "show" } else { "hide" })?;
                 println!(
                     "Thinking display: {}",
                     if self.show {
@@ -820,7 +821,8 @@ impl Agent {
                 );
             }
             "/effort" | "/reasoning" | "/thinking-budget" => {
-                let budget = (verb == "/thinking-budget")
+                let budget = verb
+                    .eq_ignore_ascii_case("/thinking-budget")
                     .then_some(arg)
                     .or_else(|| (arg == "budget").then_some(""))
                     .or_else(|| arg.strip_prefix("budget").filter(|r| r.starts_with(char::is_whitespace)).map(str::trim));
@@ -828,7 +830,7 @@ impl Agent {
                     ensure!(!b.is_empty(), "Usage: /effort budget <0-8192>");
                     let n = b.parse::<u32>()?;
                     ensure!(n <= 8192, "Budget range is 0–8192");
-                    self.opt.thinking_budget = n;
+                    self.opt.thinking_budget = Some(n);
                     println!("Thinking budget {n} (0 means unlimited)");
                     if matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
                         println!(
@@ -874,7 +876,8 @@ impl Agent {
                             _ => bail!("Use /effort off|low|medium|high or /effort budget N"),
                         };
                         self.opt.reasoning_effort = normalized.to_owned();
-                        let _ = self.store.set_pref("reasoning_effort", &self.opt.reasoning_effort);
+                        self.store
+                            .set_pref("reasoning_effort", &self.opt.reasoning_effort)?;
                         let next_model = self.model.as_ref().and_then(|m| {
                             model::model_for_effort(&self.home, normalized, m, &self.opt)
                                 .filter(|next| next.path != m.path)
@@ -944,7 +947,9 @@ impl Agent {
         if self.mode == Mode::Full {
             println!(
                 "  {}",
-                ui::accent("⚠ bypass permissions active (--dangerously-skip-permissions) · Shift+Tab to exit")
+                ui::warning(
+                    "⚠ bypass permissions active (--dangerously-skip-permissions) · Shift+Tab to exit"
+                )
             );
         }
         self.preload();
@@ -966,7 +971,7 @@ impl Agent {
             );
             let before = self.mode;
             let before_show = self.show;
-            let Some(s) = ui::prompt(
+            let input = ui::prompt(
                 &mut self.mode,
                 &mut self.show,
                 &name,
@@ -974,23 +979,21 @@ impl Agent {
                 &state,
                 self.web,
                 &input_history,
-            )?
-            else {
-                self.save(false)?;
-                return Ok(());
-            };
+            )?;
             if before != self.mode {
                 self.known = None;
             }
-            if before_show != self.show {
-                if self.show && matches!(self.opt.reasoning_effort.as_str(), "none" | "off") {
-                    self.opt.reasoning_effort = "low".into();
-                    let _ = self.store.set_pref("reasoning_effort", "low");
-                }
-                let _ = self
+            if before_show != self.show
+                && let Err(e) = self
                     .store
-                    .set_pref("thinking_display", if self.show { "show" } else { "hide" });
+                    .set_pref("thinking_display", if self.show { "show" } else { "hide" })
+            {
+                eprintln!("Could not save thinking display: {}", safe(&e.to_string()));
             }
+            let Some(s) = input else {
+                self.save(false)?;
+                return Ok(());
+            };
             let line = s.trim();
             if line.is_empty() {
                 continue;

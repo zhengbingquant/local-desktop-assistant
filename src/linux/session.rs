@@ -14,10 +14,10 @@ use std::{
 use crate::settings::{data_dir, lock, private_dir};
 
 #[derive(Serialize, Deserialize)]
-struct Transcript {
+struct Transcript<M = Vec<Value>> {
     version: u8,
     workspace: PathBuf,
-    messages: Vec<Value>,
+    messages: M,
 }
 
 pub struct Session {
@@ -80,6 +80,9 @@ impl Session {
                 dir.join(format!("{id}.json"))
             }
         };
+        if resume.is_some() {
+            ensure!(path.is_file(), "No saved session at {}", path.display());
+        }
         let guard = lock(&path.with_extension("lock"))?;
         let messages = if resume.is_some() {
             let f = File::open(&path).with_context(|| format!("Cannot open {}", path.display()))?;
@@ -120,7 +123,7 @@ impl Session {
         let saved = Transcript {
             version: 1,
             workspace: self.workspace.clone(),
-            messages: messages.to_vec(),
+            messages,
         };
         serde_json::to_writer(&mut writer, &saved)?;
         writer.flush()?;

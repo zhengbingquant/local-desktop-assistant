@@ -38,6 +38,95 @@ pub struct Server {
     started: Instant,
     ready: bool,
 }
+pub(super) fn configure_model(cmd: &mut Command, opt: &Options, m: &Model) {
+    cmd.arg("--model").arg(&m.path);
+    if m.arch == "qwen4exp" {
+        cmd.args(["--load-mode", "auto", "--lazy-mode", "on"]);
+    }
+    if let Some(ple) = &m.ple_path {
+        cmd.arg("--ple").arg(ple);
+    }
+    cmd.args([
+        "--ctx-size",
+        &m.ctx.to_string(),
+        "--flash-attn",
+        "on",
+        "--batch-size",
+        if m.is_moe() {
+            "2048"
+        } else if m.resident {
+            "256"
+        } else {
+            "512"
+        },
+        "--ubatch-size",
+        if m.resident { "128" } else { "512" },
+        "--cache-type-k",
+        &opt.kv_cache_type,
+        "--cache-type-v",
+        &opt.kv_cache_type,
+        "--jinja",
+        "--offline",
+        "--no-reasoning-preserve",
+    ]);
+    if let Some(cache_mib) = m
+        .is_moe()
+        .then(|| {
+            crate::gguf::recommended_moe_cache_mib(
+                &m.arch,
+                m.core_size_bytes,
+                m.vram_mib,
+                opt.gpu_reserve_mib as u64,
+                m.ctx,
+                &opt.kv_cache_type,
+                m.spec == "draft-mtp",
+            )
+        })
+        .flatten()
+    {
+        cmd.args([
+            "--fit",
+            "off",
+            "--n-gpu-layers",
+            "99",
+            "--cpu-moe",
+            "--moe-cache-mib",
+            &cache_mib.to_string(),
+            "--moe-cache-cpu-share",
+            "0.95",
+        ]);
+    } else {
+        cmd.args([
+            "--fit",
+            "on",
+            "--fit-target",
+            &opt.gpu_reserve_mib.to_string(),
+        ]);
+    }
+    if let Some(n) = m.threads {
+        cmd.args(["--threads", &n.to_string()]);
+    }
+    if let Some(n) = opt.batch_threads {
+        cmd.args(["--threads-batch", &n.to_string()]);
+    }
+    if m.spec != "none" {
+        cmd.args(["--spec-type", &m.spec]);
+    }
+    if m.spec == "draft-mtp" {
+        let draft_n = if m.arch == "qwen4exp" {
+            "2"
+        } else if m.resident {
+            "3"
+        } else {
+            "1"
+        };
+        cmd.args(["--spec-draft-n-max", draft_n]);
+        if let Some(p) = opt.draft_model.as_ref().or(m.draft_path.as_ref()) {
+            cmd.arg("--model-draft").arg(p);
+        }
+    }
+}
+
 impl Server {
     pub fn spawn(home: &Path, opt: &Options, m: &Model) -> Result<Self> {
         let exe = home.join("runtime/llama.cpp/llama-server.exe");
@@ -53,102 +142,21 @@ impl Server {
             .append(true)
             .open(logs.path().join("server.log"))?;
         let mut cmd = Command::new(&exe);
+        configure_model(&mut cmd, opt, m);
         cmd.current_dir(exe.parent().unwrap())
-            .arg("--model")
-            .arg(&m.path);
-        if m.arch == "qwen4exp" {
-            cmd.args(["--load-mode", "auto", "--lazy-mode", "on"]);
-        }
-        if let Some(ple) = &m.ple_path {
-            cmd.arg("--ple").arg(ple);
-        }
-        cmd.args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--api-key",
-            &key,
-            "--ctx-size",
-            &m.ctx.to_string(),
-            "--parallel",
-            "1",
-            "--flash-attn",
-            "on",
-            "--batch-size",
-            if m.is_moe() {
-                "2048"
-            } else if m.resident {
-                "256"
-            } else {
-                "512"
-            },
-            "--ubatch-size",
-            if m.resident { "128" } else { "512" },
-            "--cache-type-k",
-            &opt.kv_cache_type,
-            "--cache-type-v",
-            &opt.kv_cache_type,
-            "--jinja",
-            "--offline",
-            "--no-webui",
-            "--no-agent",
-            "--no-reasoning-preserve",
-            "--reasoning",
-            if m.reasoning { "on" } else { "off" },
-        ]);
-        if let Some(cache_mib) = m.is_moe().then(|| {
-            crate::gguf::recommended_moe_cache_mib(
-                &m.arch,
-                m.core_size_bytes,
-                m.vram_mib,
-                opt.gpu_reserve_mib as u64,
-                m.ctx,
-                &opt.kv_cache_type,
-                m.spec == "draft-mtp",
-            )
-        }).flatten() {
-            cmd.args([
-                "--fit",
-                "off",
-                "--n-gpu-layers",
-                "99",
-                "--cpu-moe",
-                "--moe-cache-mib",
-                &cache_mib.to_string(),
-                "--moe-cache-cpu-share",
-                "0.95",
+            .env("LLAMA_API_KEY", &key)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--parallel",
+                "1",
+                "--no-ui",
+                "--no-agent",
+                "--reasoning",
+                if m.reasoning { "on" } else { "off" },
             ]);
-        } else {
-            cmd.args([
-                "--fit",
-                "on",
-                "--fit-target",
-                &opt.gpu_reserve_mib.to_string(),
-            ]);
-        }
-        if let Some(n) = m.threads {
-            cmd.args(["--threads", &n.to_string()]);
-        }
-        if let Some(n) = opt.batch_threads {
-            cmd.args(["--threads-batch", &n.to_string()]);
-        }
-        if m.spec != "none" {
-            cmd.args(["--spec-type", &m.spec]);
-        }
-        if m.spec == "draft-mtp" {
-            let draft_n = if m.arch == "qwen4exp" {
-                "2"
-            } else if m.resident {
-                "3"
-            } else {
-                "1"
-            };
-            cmd.args(["--spec-draft-n-max", draft_n]);
-            if let Some(p) = opt.draft_model.as_ref().or(m.draft_path.as_ref()) {
-                cmd.arg("--model-draft").arg(p);
-            }
-        }
         cmd.stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
@@ -220,7 +228,7 @@ impl Server {
         Ok(server)
     }
     pub fn alive(&mut self) -> bool {
-        self.process.child.try_wait().ok().flatten().is_none()
+        matches!(self.process.child.try_wait(), Ok(None))
     }
     pub fn tail(&self) -> String {
         let mut s = Vec::new();
@@ -287,6 +295,7 @@ impl Server {
         let mut usage = None;
         let mut speed = None;
         let mut display = crate::history::Display::new(&body["tools"]);
+        let interactive = crate::ui::interactive();
         let mut pieces = Vec::new();
         let mut status_shown = false;
         let mut printed_any = false;
@@ -314,7 +323,7 @@ impl Server {
                             print!("{}", crate::ui::dim_italic(&t.replace('\n', "\n  ")));
                             *last_was_think = true;
                             *printed_any = true;
-                        } else if !*printed_any && !*status_shown {
+                        } else if interactive && !*printed_any && !*status_shown {
                             print!("  {}", crate::ui::muted("Thinking…"));
                             *status_shown = true;
                         }
@@ -387,7 +396,12 @@ impl Server {
             if let Some(s) = d["content"].as_str() {
                 content.push_str(s);
                 display.feed(s, false, &mut pieces);
-                if pieces.is_empty() && !show && display.is_thinking() && !printed_any && !status_shown
+                if interactive
+                    && pieces.is_empty()
+                    && !show
+                    && display.is_thinking()
+                    && !printed_any
+                    && !status_shown
                 {
                     if think_started.is_none() {
                         think_started = Some(Instant::now());
@@ -449,6 +463,11 @@ impl Server {
         }
         std::io::stdout().flush()?;
         let finish = finish.context("Incomplete generation. Partial tool calls were discarded.")?;
+        ensure!(
+            matches!(finish.as_str(), "stop" | "tool_calls" | "length"),
+            "Generation ended with {}. Partial tool calls were discarded.",
+            safe(&finish)
+        );
         let mut message = json!({"role":"assistant","content":content});
         if !reasoning.is_empty() {
             message["reasoning_content"] = reasoning.into();

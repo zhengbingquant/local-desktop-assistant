@@ -4,6 +4,10 @@
 models/
 weights/
 *.gguf
+*.gguf_file
+*.imatrix
+*.gguf.part
+*.gguf_file.part
 *.safetensors
 *.pt
 *.pth

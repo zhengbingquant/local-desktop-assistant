@@ -68,7 +68,6 @@ pub struct ModelInfo {
     pub core_size_bytes: u64,
     pub engram_size_bytes: u64,
     pub ple_path: Option<PathBuf>,
-    pub draft_path: Option<PathBuf>,
     pub name: String,
     pub arch: String,
     pub family: String,
@@ -91,8 +90,6 @@ impl ModelInfo {
     }
 
     pub fn inspect(path: &Path) -> Result<Self> {
-        let _meta = fs::metadata(path)
-            .with_context(|| format!("Cannot inspect model {}", path.display()))?;
         let file_name = path
             .file_name()
             .unwrap_or_default()
@@ -103,9 +100,9 @@ impl ModelInfo {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let fields = crate::gguf::metadata(path, None)
+        let metadata = crate::gguf::inspect(path)
             .with_context(|| format!("Cannot read GGUF metadata from {}", path.display()))?;
-        let get = |k: &str| fields.get(k).unwrap_or(&Value::Null);
+        let get = |k: &str| metadata.fields.get(k).unwrap_or(&Value::Null);
 
         let mut name: String = get("general.name")
             .as_str()
@@ -151,7 +148,6 @@ impl ModelInfo {
             .as_u64()
             .unwrap_or(0)
             > 0;
-        let draft_path = None;
 
         let template = get("tokenizer.chat_template").as_str().unwrap_or("");
         let supports_thinking = if !template.is_empty() {
@@ -169,9 +165,9 @@ impl ModelInfo {
         let sampling_temp = get("general.sampling.temp").as_f64();
         let sampling_top_p = get("general.sampling.top_p").as_f64();
         let sampling_top_k = get("general.sampling.top_k").as_u64();
-        let ple_path = crate::gguf::find_external_ple(path, &arch);
-        let (core_size_bytes, engram_size_bytes) =
-            crate::gguf::model_byte_breakdown(path, &arch, ple_path.as_deref());
+        let ple_path = metadata.ple_path;
+        let core_size_bytes = metadata.core_bytes;
+        let engram_size_bytes = metadata.engram_bytes;
         let size_bytes = core_size_bytes.saturating_add(engram_size_bytes);
 
         Ok(Self {
@@ -181,7 +177,6 @@ impl ModelInfo {
             core_size_bytes,
             engram_size_bytes,
             ple_path,
-            draft_path,
             name,
             arch,
             family,
@@ -223,7 +218,6 @@ impl ModelInfo {
             core_size_bytes: len,
             engram_size_bytes: 0,
             ple_path: None,
-            draft_path: None,
             name: stem.clone(),
             arch: String::new(),
             family: stem.to_ascii_lowercase(),
@@ -346,21 +340,19 @@ pub fn resolve_arg(arg: &str, models: &[ModelInfo]) -> Result<ModelInfo> {
     if matches!(
         lower_clean.as_str(),
         "uncensored" | "abliterated" | "obliterated" | "heretic" | "dealignai" | "sc117"
-    ) {
-        if let Some(found) = models
-            .iter()
-            .find(|m| crate::gguf::is_uncensored_variant(&m.path, &m.name))
-        {
-            return Ok(found.clone());
-        }
+    ) && let Some(found) = models
+        .iter()
+        .find(|m| crate::gguf::is_uncensored_variant(&m.path, &m.name))
+    {
+        return Ok(found.clone());
     }
-    if matches!(lower_clean.as_str(), "normal" | "standard" | "base" | "ud") {
-        if let Some(found) = models
-            .iter()
-            .find(|m| !crate::gguf::is_uncensored_variant(&m.path, &m.name))
-        {
-            return Ok(found.clone());
-        }
+    if matches!(lower_clean.as_str(), "normal" | "standard" | "base" | "ud")
+        && let Some(found) = models.iter().find(|m| {
+            m.file_name.to_ascii_lowercase().contains("ud-q4_k_xl")
+                && !crate::gguf::is_uncensored_variant(&m.path, &m.name)
+        })
+    {
+        return Ok(found.clone());
     }
     let needle = match lower_clean.as_str() {
         "qwen4" | "35b" | "a3b" => "qwen4-35b-a3b".to_owned(),

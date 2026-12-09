@@ -52,8 +52,9 @@ struct Options {
     draft_model: Option<PathBuf>,
     #[arg(global=true, long,default_value="low",value_parser=["off","none","low","medium","high"])]
     reasoning_effort: String,
-    #[arg(global=true, long,default_value_t=512,value_parser=clap::value_parser!(u32).range(0..=8192))]
-    thinking_budget: u32,
+    /// Override the effort's thinking-token budget (0 for unlimited)
+    #[arg(global=true, long,value_parser=clap::value_parser!(u32).range(0..=8192))]
+    thinking_budget: Option<u32>,
     #[arg(global=true, long,default_value="hide",value_parser=["show","hide"])]
     thinking_display: String,
     #[arg(global=true, long,default_value="off",value_parser=["off","auto"])]
@@ -65,6 +66,17 @@ struct Options {
     /// Skip all tool approval prompts for this session (sets Full access mode)
     #[arg(global = true, long)]
     dangerously_skip_permissions: bool,
+}
+impl Options {
+    fn reasoning_budget(&self) -> u32 {
+        self.thinking_budget
+            .unwrap_or(match self.reasoning_effort.as_str() {
+                "low" => 1024,
+                "medium" => 3072,
+                "high" => 7168,
+                _ => 0,
+            })
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -112,7 +124,9 @@ impl Mode {
 pub fn safe(s: &str) -> String {
     let mut output = String::with_capacity(s.len());
     for c in s.chars() {
-        if c.is_control() && !matches!(c, '\n' | '\t') {
+        if (c.is_control() && !matches!(c, '\n' | '\t'))
+            || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
             output.extend(c.escape_default());
         } else {
             output.push(c);
@@ -159,7 +173,7 @@ fn reset_interrupt() {
     INTERRUPTED.store(false, Ordering::SeqCst)
 }
 fn run() -> Result<()> {
-    let opt = Options::parse_from(std::env::args_os().map(|arg| {
+    let mut opt = Options::parse_from(std::env::args_os().map(|arg| {
         let normalized = arg.to_string_lossy().to_ascii_lowercase();
         let mapped = match normalized.as_str() {
             "-workspacepath" => "--workspace",
@@ -188,11 +202,15 @@ fn run() -> Result<()> {
             "Thread count must be between 1 and {max}"
         );
     }
-    if let Some(p) = &opt.draft_model {
+    if let Some(p) = &mut opt.draft_model {
         ensure!(
-            p.is_file() && matches!(opt.speculative.as_str(), "auto" | "draft-mtp"),
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && matches!(opt.speculative.as_str(), "auto" | "draft-mtp"),
             "Draft model requires an existing GGUF and compatible speculative mode"
         );
+        *p = dunce::canonicalize(&*p)?;
     }
     let home = if let Some(p) = &opt.home {
         dunce::canonicalize(p)?
